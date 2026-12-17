@@ -10,6 +10,18 @@ import type {
   AccountSnapshot,
   AddAccountInput,
 } from './types';
+import {
+  createAccount,
+  listTransactionHistory,
+  mergeAccount,
+  watchBalance,
+  type CreateAccountOptions,
+  type ListTransactionHistoryOptions,
+  type MergeAccountOptions,
+  type TransactionHistoryEntry,
+  type WatchBalanceOptions,
+} from './operations';
+import type { SubmittedTx } from '../stellar/transaction';
 
 /** Snapshot schema version emitted by {@link AccountManager.exportState}. */
 export const ACCOUNT_SNAPSHOT_VERSION = 1;
@@ -462,6 +474,58 @@ export class AccountManager {
       this.emit({ type: 'removed', account });
     }
     this.currentActiveId = null;
+  }
+
+  /**
+   * Lists an account's transaction history as one entry per transaction.
+   * Multi-operation transactions are grouped into a single row with their
+   * operations nested, not split into one row per operation.
+   */
+  listTransactionHistory(
+    publicKey: string,
+    options?: ListTransactionHistoryOptions,
+  ): Promise<TransactionHistoryEntry[]> {
+    return listTransactionHistory(publicKey, options);
+  }
+
+  /**
+   * Polls an account balance and returns an unsubscribe function. Calling
+   * unsubscribe — even synchronously after subscribing — stops all polling.
+   */
+  watchBalance(
+    publicKey: string,
+    onBalance: (balanceXLM: string) => void,
+    options?: WatchBalanceOptions,
+  ): () => void {
+    return watchBalance(publicKey, onBalance, options);
+  }
+
+  /**
+   * Creates an account at `publicKey`. Throws `AccountAlreadyExistsError`
+   * when the address is already funded, before attempting creation.
+   * Uses this manager's keypair as the funder unless one is passed.
+   */
+  createAccount(
+    params: {
+      publicKey: string;
+      startingBalance: string;
+    } & CreateAccountOptions,
+  ): Promise<SubmittedTx> {
+    return createAccount({ ...params, keypair: params.keypair ?? this.keypair ?? undefined });
+  }
+
+  /**
+   * Merges `sourcePublicKey` into `destinationPublicKey`. Warns that the
+   * source account's off-chain profile/reputation data is forfeited.
+   * Uses this manager's keypair as the signer unless one is passed.
+   */
+  mergeAccount(
+    params: {
+      sourcePublicKey: string;
+      destinationPublicKey: string;
+    } & MergeAccountOptions,
+  ): Promise<SubmittedTx> {
+    return mergeAccount({ ...params, keypair: params.keypair ?? this.keypair ?? undefined });
   }
 
   private activateIfRequested(id: string, requested: boolean | undefined): void {
