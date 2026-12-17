@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { IPFSUploadOptions, IPFSUploadResult } from '../storage/ipfs';
-import type { SDKResult } from '../types';
+import type { SDKResult } from '../types/index';
 
 /** Anything that can pin a file to IPFS. `IPFSStorage` satisfies it. */
 export interface DeliverableUploader {
