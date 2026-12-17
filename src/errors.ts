@@ -33,7 +33,8 @@ export type TrustFlowErrorCode =
   | 'STORAGE_GATEWAY_ERROR'
   | 'INVALID_EXPIRATION'
   | 'ENCRYPTION_ERROR'
-  | 'DECRYPTION_ERROR';
+  | 'DECRYPTION_ERROR'
+  | 'VOTING_WINDOW_CLOSED';
 
 export class TrustFlowError extends Error {
   readonly code: TrustFlowErrorCode;
@@ -207,5 +208,13 @@ export class TrustFlowError extends Error {
       ? detail
       : `Invalid expiration: ${detail}`;
     return new TrustFlowError(message, 'INVALID_EXPIRATION', cause, field);
+  }
+
+  static votingWindowClosed(disputeId: string, detail?: string): TrustFlowError {
+    const reason = detail ? `: ${detail}` : '';
+    return new TrustFlowError(
+      `Voting window for dispute ${disputeId} has closed${reason}`,
+      'VOTING_WINDOW_CLOSED',
+    );
   }
 }

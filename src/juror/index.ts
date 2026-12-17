@@ -5,4 +5,7 @@ export type {
   SubmitRevealParams,
   SubmitRevealResult,
   SubmitRevealSDKResult,
+  JurorAssignment,
+  GetJurorAssignmentsParams,
+  GetJurorAssignmentsSDKResult,
 } from '../types/juror';
