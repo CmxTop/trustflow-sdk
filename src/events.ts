@@ -340,3 +340,214 @@ export function createRpcEventFetcher(
     return page.events;
   };
 }
+
+/**
+ * Typed listener callback accepted by {@link TrustFlowEventEmitter}.
+ *
+ * @typeParam TPayload - Payload type delivered to the listener
+ */
+export type TrustFlowEventListener<TPayload = unknown> = (payload: TPayload) => void;
+
+/**
+ * Lightweight, strongly-typed event emitter with safe `.once()` / `.off()`
+ * wrapper tracking (#807).
+ *
+ * Listeners registered with {@link once} can be cancelled before firing by
+ * passing the original listener reference to {@link off}. Once a one-time
+ * listener fires (or is cancelled), all internal wrapper references are pruned
+ * immediately so repeated `.off()` calls are safe no-ops and no memory leaks.
+ *
+ * @typeParam TEvents - Map of event names to their payload types
+ *
+ * @example
+ * ```typescript
+ * interface AppEvents {
+ *   ready: { ledger: number };
+ *   error: Error;
+ * }
+ *
+ * const emitter = new TrustFlowEventEmitter<AppEvents>();
+ * const onReady = ({ ledger }: { ledger: number }) => console.log(ledger);
+ * emitter.once('ready', onReady);
+ * emitter.off('ready', onReady); // cleanly removes the wrapper before emit
+ * ```
+ */
+export class TrustFlowEventEmitter<
+  TEvents extends Record<string, unknown> = Record<string, unknown>,
+> {
+  private readonly listeners = new Map<string, Set<TrustFlowEventListener<any>>>();
+  private readonly onceWrappers = new Map<
+    string,
+    Map<TrustFlowEventListener<any>, Set<TrustFlowEventListener<any>>>
+  >();
+
+  /**
+   * Registers a persistent listener for `event`.
+   *
+   * @param event - Event name
+   * @param listener - Callback invoked on every emission of `event`
+   * @returns `this` for chaining
+   */
+  on<K extends keyof TEvents & string>(
+    event: K,
+    listener: TrustFlowEventListener<TEvents[K]>,
+  ): this {
+    let set = this.listeners.get(event);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(event, set);
+    }
+    set.add(listener);
+    return this;
+  }
+
+  /**
+   * Registers a one-time listener for `event`. Automatically unsubscribes
+   * itself before invoking `listener` on the first emission, and can be
+   * removed prior to firing by passing `listener` to {@link off}.
+   *
+   * @param event - Event name
+   * @param listener - Callback invoked at most once
+   * @returns `this` for chaining
+   */
+  once<K extends keyof TEvents & string>(
+    event: K,
+    listener: TrustFlowEventListener<TEvents[K]>,
+  ): this {
+    const wrapper: TrustFlowEventListener<TEvents[K]> = (payload) => {
+      this.removeOnceWrapper(event, listener, wrapper);
+      listener(payload);
+    };
+
+    let byListener = this.onceWrappers.get(event);
+    if (!byListener) {
+      byListener = new Map();
+      this.onceWrappers.set(event, byListener);
+    }
+    let wrappers = byListener.get(listener);
+    if (!wrappers) {
+      wrappers = new Set();
+      byListener.set(listener, wrappers);
+    }
+    wrappers.add(wrapper);
+
+    return this.on(event, wrapper);
+  }
+
+  /**
+   * Removes a listener previously registered with {@link on} or {@link once}.
+   * Safe and idempotent if the listener was never registered, was already
+   * removed, or already auto-fired.
+   *
+   * @param event - Event name
+   * @param listener - Original listener function to remove
+   * @returns `this` for chaining
+   */
+  off<K extends keyof TEvents & string>(
+    event: K,
+    listener: TrustFlowEventListener<TEvents[K]>,
+  ): this {
+    const set = this.listeners.get(event);
+    if (set) {
+      set.delete(listener);
+    }
+
+    const byListener = this.onceWrappers.get(event);
+    const wrappers = byListener?.get(listener);
+    if (wrappers) {
+      for (const wrapper of wrappers) {
+        set?.delete(wrapper);
+      }
+      byListener!.delete(listener);
+      if (byListener!.size === 0) {
+        this.onceWrappers.delete(event);
+      }
+    }
+
+    if (set && set.size === 0) {
+      this.listeners.delete(event);
+    }
+
+    return this;
+  }
+
+  /**
+   * Synchronously invokes all listeners registered for `event` with `payload`.
+   *
+   * @param event - Event name
+   * @param payload - Event payload passed to each listener
+   * @returns `true` if at least one listener was invoked, `false` otherwise
+   */
+  emit<K extends keyof TEvents & string>(event: K, payload: TEvents[K]): boolean {
+    const set = this.listeners.get(event);
+    if (!set || set.size === 0) return false;
+    const snapshot = [...set];
+    for (const listener of snapshot) {
+      listener(payload);
+    }
+    return true;
+  }
+
+  /**
+   * Returns the number of active listeners for a specific `event`, or across
+   * all events when `event` is omitted.
+   *
+   * @param event - Optional event name to count
+   * @returns Active listener count
+   */
+  listenerCount<K extends keyof TEvents & string>(event?: K): number {
+    if (event !== undefined) {
+      return this.listeners.get(event)?.size ?? 0;
+    }
+    let total = 0;
+    for (const set of this.listeners.values()) {
+      total += set.size;
+    }
+    return total;
+  }
+
+  /**
+   * Removes all listeners (including tracked `once` wrappers) for a specific
+   * `event`, or for all events when `event` is omitted.
+   *
+   * @param event - Optional event name to clear
+   * @returns `this` for chaining
+   */
+  removeAllListeners<K extends keyof TEvents & string>(event?: K): this {
+    if (event !== undefined) {
+      this.listeners.delete(event);
+      this.onceWrappers.delete(event);
+    } else {
+      this.listeners.clear();
+      this.onceWrappers.clear();
+    }
+    return this;
+  }
+
+  private removeOnceWrapper(
+    event: string,
+    listener: TrustFlowEventListener<any>,
+    wrapper: TrustFlowEventListener<any>,
+  ): void {
+    const set = this.listeners.get(event);
+    if (set) {
+      set.delete(wrapper);
+      if (set.size === 0) {
+        this.listeners.delete(event);
+      }
+    }
+
+    const byListener = this.onceWrappers.get(event);
+    if (!byListener) return;
+    const wrappers = byListener.get(listener);
+    if (wrappers) {
+      wrappers.delete(wrapper);
+      if (wrappers.size === 0) {
+        byListener.delete(listener);
+      }
+    }
+    if (byListener.size === 0) {
+      this.onceWrappers.delete(event);
+    }
+  }
+}
