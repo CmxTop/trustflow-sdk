@@ -9,6 +9,10 @@ export {
   type SpecEnumCase,
   type SpecUnion,
   type SpecUnionCase,
+  type SpecUpgradeStatus,
+  computeSpecContentHash,
+  recordAndDetectSpecUpgrade,
+  clearSpecContentHashes,
 } from './spec';
 export {
   SorobanContractClient,
