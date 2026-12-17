@@ -294,6 +294,8 @@ async function withRetry<T>(
 export class TransactionPipeline {
   private readonly server: rpc.Server;
   private readonly pipelineLogger = logger;
+  /** In-flight broadcast hashes, so a fee-bump can supersede the original entry. */
+  private readonly pendingByHash = new Map<string, string>();
 
   constructor(private readonly client: TrustFlowClient) {
     // Note: the Stellar SDK's `rpc.Server` (v15.x) ignores its `timeout`
@@ -615,6 +617,8 @@ export class TransactionPipeline {
           attempt: bumpNumber,
           reason: 'confirmation-timeout',
         });
+        // Fee-bump resubmission supersedes the original pending entry.
+        this.pendingByHash.delete(currentEnvelope.hash().toString('hex'));
 
         this.pipelineLogger.info('Resubmitting transaction with a higher fee', {
           bumpNumber,
@@ -819,10 +823,12 @@ export class TransactionPipeline {
             // would run the operation a second time (#765).
             const landed = await this.findLandedLedger(sendResult.hash, options);
             if (landed) {
+              this.pendingByHash.delete(sendResult.hash);
               return this.submissionResult(tx, sendResult.hash, attempt, landed.ledger);
             }
           }
           // Terminal: the node evaluated and rejected this envelope.
+          this.pendingByHash.delete(sendResult.hash);
           throw TrustFlowError.submissionFailed(
             `node rejected transaction (${sendResult.hash})`,
             sendResult.errorResult,
@@ -834,8 +840,12 @@ export class TransactionPipeline {
           throw markTransient(TrustFlowError.submissionFailed('node reported TRY_AGAIN_LATER'));
         }
 
+        // Track the broadcast hash so a fee-bump resubmission can supersede it.
+        this.pendingByHash.set(sendResult.hash, sendResult.hash);
+
         enterStage('confirming');
         const ledger = await this.pollForConfirmation(sendResult.hash, options);
+        this.pendingByHash.delete(sendResult.hash);
         return this.submissionResult(tx, sendResult.hash, attempt, ledger);
       },
       { ...options, timeoutMs: undefined },
@@ -1035,6 +1045,8 @@ export class TransactionPipeline {
       attempt: 1,
       reason: 'fee-rejection',
     });
+    // A fee-bump resubmission supersedes the original: drop its pending entry.
+    this.pendingByHash.delete(prepared.data.hash().toString('hex'));
 
     const escalatedSubmission = await this.submit(feeBumped.data, {
       ...params.submit,
@@ -1101,6 +1113,7 @@ export class TransactionPipeline {
         // Terminal: the transaction is on the ledger and failed. Resending it
         // cannot change the result and only confuses double-submit tracking
         // (#245), so this is not marked transient.
+        this.pendingByHash.delete(hash);
         throw TrustFlowError.submissionFailed(`transaction ${hash} failed on-chain`);
       }
 
