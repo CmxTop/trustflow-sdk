@@ -17,7 +17,7 @@ import type { SDKResult } from '../types/index';
 import { buildVoteArgs, buildRevealArgs } from '../contract/build';
 import { invokeContract } from '../contract/invoke';
 import { VoteSchema } from '../schemas';
-import { TrustFlowError } from '../errors';
+import { TrustFlowError, mapContractError } from '../errors';
 import { randomBytes } from '../utils/crypto';
 import { isValidEscrowId, isValidStellarAddress } from '../utils/validation';
 
@@ -92,7 +92,11 @@ export function createVoteCommitment(voteForDepositor: boolean, salt?: Uint8Arra
  * @param salt - The 32-byte secret salt used during commitment creation
  * @returns RevealVoteResult containing the vote, salt, and verified commitment hash
  */
-export function revealVote(voteForDepositor: boolean, salt: Uint8Array): RevealVoteResult {
+export function revealVote(
+  voteForDepositor: boolean,
+  salt: Uint8Array,
+  expectedCommitment?: Uint8Array | string,
+): RevealVoteResult {
   if ((voteForDepositor as unknown) === 'abstain') {
     throw new TrustFlowError(
       "Commit-reveal voting does not support 'abstain'. Callers needing 'abstain' must cast a plaintext vote instead.",
@@ -115,6 +119,19 @@ export function revealVote(voteForDepositor: boolean, salt: Uint8Array): RevealV
   const commitment = new Uint8Array(hash(Buffer.from(preimage)));
   const commitmentHex = Buffer.from(commitment).toString('hex');
   const saltHex = Buffer.from(salt).toString('hex');
+
+  if (expectedCommitment !== undefined) {
+    const expectedHex =
+      typeof expectedCommitment === 'string'
+        ? expectedCommitment.toLowerCase().replace(/^0x/, '')
+        : Buffer.from(expectedCommitment).toString('hex');
+    if (commitmentHex !== expectedHex) {
+      throw new TrustFlowError(
+        'Reveal does not hash back to the original commitment',
+        'VALIDATION_ERROR',
+      );
+    }
+  }
 
   return {
     voteForDepositor,
@@ -432,6 +449,19 @@ export class JurorClient {
       return { ok: false, error: 'Salt must be a 32-byte Uint8Array or 64-character hex string' };
     }
 
+    const saltBytes =
+      typeof p.salt === 'string' ? Uint8Array.from(Buffer.from(p.salt, 'hex')) : p.salt;
+    if (p.commitment !== undefined) {
+      try {
+        revealVote(p.voteForDepositor, saltBytes, p.commitment);
+      } catch (e) {
+        return {
+          ok: false,
+          error: e instanceof Error ? e.message : 'Reveal does not hash back to the original commitment',
+        };
+      }
+    }
+
     let args: unknown[];
     try {
       args = buildRevealArgs(p.disputeId, p.jurorAddress, p.voteForDepositor, p.salt);
@@ -462,4 +492,56 @@ export class JurorClient {
       },
     };
   }
+
+  /**
+   * Claims a juror reward for a dispute. Throws {@link AlreadyClaimedError}
+   * when the reward was already claimed (contract error #12).
+   */
+  async claimJurorReward(params: {
+    disputeId: string;
+    jurorAddress: string;
+  }): Promise<SDKResult<{ txHash: string; disputeId: string; jurorAddress: string }>> {
+    const result = await invokeContract(
+      this.getTrustFlowClient(),
+      'claim_juror_reward',
+      [params.disputeId, params.jurorAddress],
+      params.jurorAddress,
+    );
+    if (!result.success) {
+      throw mapContractError(result.error, result.errorCode);
+    }
+    return {
+      ok: true,
+      data: {
+        txHash: result.txHash ?? '',
+        disputeId: params.disputeId,
+        jurorAddress: params.jurorAddress,
+      },
+    };
+  }
+}
+
+/**
+ * Non-authoritative local preview of juror selection for UI only (issue #933).
+ * Seeds from a higher-entropy source than Date.now(); never use as an actual
+ * selection mechanism — on-chain randomness is authoritative.
+ */
+export function previewJurorSelection(pool: string[], seed?: Uint8Array): string | undefined {
+  if (pool.length === 0) return undefined;
+  const s = seed ?? randomBytes(32);
+  let acc = 0;
+  for (let i = 0; i < s.length; i++) acc = (acc + s[i]!) % pool.length;
+  return pool[acc];
+}
+
+/**
+ * Eligibility check that subtracts pending (not-yet-settled) stake withdrawals
+ * so a juror about to drop below the threshold is excluded (issue #932).
+ */
+export function isJurorEligible(params: {
+  stakedBalance: bigint;
+  pendingWithdrawal: bigint;
+  threshold: bigint;
+}): boolean {
+  return params.stakedBalance - params.pendingWithdrawal >= params.threshold;
 }

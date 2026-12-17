@@ -99,6 +99,11 @@ export interface SubmitRevealParams {
   voteForDepositor: boolean;
   /** The 32-byte secret salt used during commitment creation (Uint8Array or 64-char hex string). */
   salt: Uint8Array | string;
+  /**
+   * Original commitment hash. When set, the SDK verifies the reveal hashes
+   * back to it before submission and fails with a clear error on mismatch.
+   */
+  commitment?: Uint8Array | string;
 }
 
 /**

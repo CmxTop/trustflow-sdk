@@ -1,4 +1,10 @@
-export { JurorClient, createVoteCommitment, revealVote } from './client';
+export {
+  JurorClient,
+  createVoteCommitment,
+  revealVote,
+  previewJurorSelection,
+  isJurorEligible,
+} from './client';
 export type {
   VoteCommitment,
   RevealVoteResult,
