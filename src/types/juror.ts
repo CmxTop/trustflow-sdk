@@ -3,6 +3,31 @@ import type { StellarAddress, EscrowId, TxHash, SDKResult } from './index';
 /** A juror's decision on a dispute. */
 export type VoteChoice = 'approve' | 'reject' | 'abstain';
 
+/** A dispute a juror has been assigned to. */
+export interface JurorAssignment {
+  /** ID of the assigned dispute. */
+  disputeId: EscrowId;
+  /** Stellar address of the assigned juror. */
+  jurorAddress: StellarAddress;
+  /** Whether the juror has already cast a vote on this dispute. */
+  voted?: boolean;
+  /** UNIX ms timestamp when the dispute's voting window closes, if known. */
+  votingEndsAt?: number | string;
+  /** Dispute status as reported by the backend. */
+  status?: string;
+}
+
+/** Parameters for {@link JurorClient.getJurorAssignments}. */
+export interface GetJurorAssignmentsParams {
+  /** Stellar wallet address of the juror. */
+  wallet: StellarAddress;
+  /**
+   * When true (default), exclude disputes the juror has already voted on so
+   * the result is only genuinely pending work.
+   */
+  excludeVoted?: boolean;
+}
+
 /** A vote cast in the open, readable directly from the ledger. */
 export interface PlaintextVote {
   encrypted: false;
@@ -30,7 +55,15 @@ export interface CastVoteParams {
   jurorAddress: StellarAddress;
   /** The vote itself, either plaintext or encrypted. */
   vote: VotePayload;
+  /**
+   * Optional pre-fetched voting-window end (UNIX ms). When omitted the SDK
+   * fetches the dispute before submitting so it can reject a closed window
+   * client-side.
+   */
+  votingEndsAt?: number | string;
 }
+
+export type GetJurorAssignmentsSDKResult = SDKResult<JurorAssignment[]>;
 
 export interface CastVoteResult {
   txHash: TxHash;
