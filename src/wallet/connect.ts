@@ -2,7 +2,7 @@ import type { WalletConnection, WalletType } from './types';
 import { isWalletRejection } from './types';
 import { getFreighter } from './freighter';
 import { getAlbedo } from './albedo';
-import { TrustFlowError } from '../errors';
+import { TrustFlowError, UserRejectedError } from '../errors';
 
 /** Options for {@link connectWallet}. */
 export interface ConnectWalletOptions {
@@ -63,8 +63,27 @@ function isFreighterMessage(data: unknown): boolean {
  * On a Freighter message it re-reads the public key from the wallet — the
  * authoritative answer — and reports it if it changed. Messages that arrive
  * while that read is in flight are ignored, so the read's own response cannot
- * trigger another read.
+ * trigger another read. A module-level last-key/last-time guard also collapses
+ * two extension events that fire for one logical switch into a single callback
+ * (#939).
  */
+const ACCOUNT_CHANGE_DEDUPE_MS = 250;
+let lastReportedKey: string | null = null;
+let lastReportedAt = 0;
+
+function reportAccountChange(
+  onAccountChange: (publicKey: string) => void,
+  publicKey: string,
+): void {
+  const now = Date.now();
+  if (publicKey === lastReportedKey && now - lastReportedAt < ACCOUNT_CHANGE_DEDUPE_MS) {
+    return;
+  }
+  lastReportedKey = publicKey;
+  lastReportedAt = now;
+  onAccountChange(publicKey);
+}
+
 function startAccountWatcher(
   initialPublicKey: string,
   onAccountChange: (publicKey: string) => void,
@@ -93,7 +112,7 @@ function startAccountWatcher(
         if (accountWatcher?.handler !== handler) return;
         if (publicKey && publicKey !== current) {
           current = publicKey;
-          onAccountChange(publicKey);
+          reportAccountChange(onAccountChange, publicKey);
         }
       })
       .catch(() => {
@@ -121,6 +140,36 @@ function normalizeWalletNetwork(name: string): string {
 const inFlightConnections = new Map<WalletType, Promise<WalletConnection>>();
 
 /**
+ * How long to wait for Freighter's `getPublicKey` before treating a silent
+ * reject prompt as a user rejection (#935). Some extension builds never settle
+ * the promise when the user clicks cancel, leaving `connect()` pending forever.
+ */
+const FREIGHTER_CONNECT_TIMEOUT_MS = 60_000;
+
+/** Rejects with {@link UserRejectedError} when `promise` has not settled in `ms`. */
+function withConnectTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(
+        new UserRejectedError(
+          `${what} timed out after ${ms}ms; treating the silent prompt as a user rejection`,
+        ),
+      );
+    }, ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+/**
  * Attempts to establish a connection with the specified Stellar wallet.
  * If the user rejects the connection dialog, a retryable TrustFlowError with
  * code 'USER_REJECTED' is thrown, leaving the connection state clean for subsequent attempts.
@@ -130,22 +179,28 @@ const inFlightConnections = new Map<WalletType, Promise<WalletConnection>>();
  * caller sees the same result or error. Once the attempt settles, the next call
  * starts a new one, so a retry after a rejection prompts again.
  */
-export function connectWallet(type: WalletType = 'freighter'): Promise<WalletConnection> {
+export function connectWallet(
+  type: WalletType = 'freighter',
+  options: ConnectWalletOptions = {},
+): Promise<WalletConnection> {
   const pending = inFlightConnections.get(type);
   if (pending) return pending;
 
-  const attempt = openWalletConnection(type).finally(() => {
+  const attempt = openWalletConnection(type, options).finally(() => {
     inFlightConnections.delete(type);
   });
   inFlightConnections.set(type, attempt);
   return attempt;
 }
 
-async function openWalletConnection(type: WalletType): Promise<WalletConnection> {
+/**
+ * Opens a wallet connection. Split from {@link connectWallet} so overlapping
+ * calls share one attempt (#741).
+ *
  * @param type - Wallet to connect, defaults to `'freighter'`
  * @param options - `onAccountChange` to be told when the Freighter account changes
  */
-export async function connectWallet(
+async function openWalletConnection(
   type: WalletType = 'freighter',
   options: ConnectWalletOptions = {},
 ): Promise<WalletConnection> {
@@ -158,7 +213,13 @@ export async function connectWallet(
       throw new TrustFlowError('Freighter not installed', 'UNAUTHORIZED');
     }
     try {
-      const publicKey = await freighter.getPublicKey();
+      // Freighter can leave `getPublicKey` pending forever when the user hits
+      // reject (#935); time out and surface a typed UserRejectedError.
+      const publicKey = await withConnectTimeout(
+        freighter.getPublicKey(),
+        FREIGHTER_CONNECT_TIMEOUT_MS,
+        'Freighter connect',
+      );
       if (!publicKey) {
         // Freighter installed but no key: almost always a locked wallet (#723).
         // Not a rejection, so it is not reported as USER_REJECTED.
@@ -174,8 +235,9 @@ export async function connectWallet(
       }
       return { type: 'freighter', publicKey, network };
     } catch (e: unknown) {
+      if (e instanceof UserRejectedError) throw e;
       if (isWalletRejection(e)) {
-        throw TrustFlowError.userRejected(
+        throw new UserRejectedError(
           e instanceof Error ? e.message : 'User rejected Freighter connection',
           e,
         );
@@ -199,8 +261,9 @@ export async function connectWallet(
       const network = res.network ? normalizeWalletNetwork(res.network) : 'TESTNET';
       return { type: 'albedo', publicKey: res.pubkey, network };
     } catch (e: unknown) {
+      if (e instanceof UserRejectedError) throw e;
       if (isWalletRejection(e)) {
-        throw TrustFlowError.userRejected(
+        throw new UserRejectedError(
           e instanceof Error ? e.message : 'User rejected Albedo connection',
           e,
         );

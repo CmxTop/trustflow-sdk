@@ -36,6 +36,18 @@ import type { ApiRetryConfig } from './utils/http';
 /** Default TTL for opt-in Horizon balance caching. */
 export const DEFAULT_BALANCE_CACHE_TTL_MS = 5_000;
 
+/** True when a Horizon load failure means the account has never been funded. */
+function isAccountNotFoundError(error: unknown): boolean {
+  if (error instanceof TrustFlowError) {
+    return error.code === 'ACCOUNT_NOT_FOUND' || error.code === 'NOT_FOUND';
+  }
+  if (!error || typeof error !== 'object') return false;
+  const e = error as { name?: string; message?: string; response?: { status?: number } };
+  if (e.name === 'NotFoundError') return true;
+  if (e.response?.status === 404) return true;
+  return /account not found|not found/i.test(String(e.message ?? ''));
+}
+
 /** Controls cache behavior for a single balance lookup. */
 export interface GetBalanceOptions {
   /** Fetch from Horizon even when a non-expired cached balance is available. */
@@ -558,6 +570,15 @@ export class TrustFlowClient {
     } catch (error) {
       // Keep a timeout distinguishable from a balance-fetch failure.
       if (error instanceof TrustFlowError && error.code === 'TIMEOUT') throw error;
+      // Distinguish "account does not exist" from a genuine zero balance (#938).
+      if (isAccountNotFoundError(error)) {
+        throw new TrustFlowError(
+          `Account ${address} does not exist (not yet funded)`,
+          'ACCOUNT_NOT_FOUND',
+          error,
+          'address',
+        );
+      }
       throw new TrustFlowError(
         `Failed to fetch balance for ${address}`,
         'BALANCE_FETCH_ERROR',

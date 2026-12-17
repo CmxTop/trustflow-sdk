@@ -55,7 +55,13 @@ export async function signWithFreighter(
   let signedXDR: string;
   try {
     const walletNetwork = await freighter.getNetwork();
-    if (walletNetwork && normalizeWalletNetwork(walletNetwork) !== network) {
+    const normalizedWallet = walletNetwork ? normalizeWalletNetwork(walletNetwork) : '';
+    if (!normalizedWallet || !(normalizedWallet in NETWORK_CONFIGS)) {
+      throw TrustFlowError.signingFailed(
+        `refusing to sign for ${network}: wallet network "${walletNetwork}" is unknown`,
+      );
+    }
+    if (normalizedWallet !== network) {
       throw TrustFlowError.signingFailed(`wallet is on ${walletNetwork}, expected ${network}`);
     }
     ({ signedXDR } = await freighter.signTransaction(transaction.toEnvelope().toXDR('base64'), {

@@ -220,6 +220,18 @@ export class TrustFlowError extends Error {
 }
 
 /**
+ * Thrown when the user rejects a wallet connection or signing prompt.
+ * Also thrown when a wallet extension never settles after a rejection
+ * (no reject event) and the SDK's timeout fallback fires (#935).
+ */
+export class UserRejectedError extends TrustFlowError {
+  constructor(message = 'User rejected wallet request', cause?: unknown) {
+    super(message, 'USER_REJECTED', cause);
+    this.name = 'UserRejectedError';
+  }
+}
+
+/**
  * Thrown when a juror reward (or similar one-shot claim) was already claimed.
  * Maps contract error `Error(Contract, #12)`.
  */

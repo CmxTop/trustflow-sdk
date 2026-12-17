@@ -81,7 +81,16 @@ export function createFreighterAdapter(options: FreighterAdapterOptions = {}): W
           );
         }
         const walletNetwork = await freighter.getNetwork();
-        if (walletNetwork && normalizeNetwork(walletNetwork) !== requested) {
+        const normalizedWallet = walletNetwork ? normalizeNetwork(walletNetwork) : '';
+        if (!normalizedWallet || !(normalizedWallet in NETWORK_CONFIGS)) {
+          // Without a verifiable wallet network we cannot honour the
+          // transaction's intended network (#936), so refuse rather than
+          // silently sign under whatever the extension is set to.
+          throw TrustFlowError.signingFailed(
+            `refusing to sign for ${requested}: wallet network "${walletNetwork}" is unknown`,
+          );
+        }
+        if (normalizedWallet !== requested) {
           throw TrustFlowError.signingFailed(
             `refusing to sign for ${requested}: wallet is on ${walletNetwork}`,
           );
