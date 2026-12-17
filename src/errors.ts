@@ -218,3 +218,25 @@ export class TrustFlowError extends Error {
     );
   }
 }
+
+/**
+ * Thrown when a juror reward (or similar one-shot claim) was already claimed.
+ * Maps contract error `Error(Contract, #12)`.
+ */
+export class AlreadyClaimedError extends TrustFlowError {
+  constructor(message = 'Reward already claimed') {
+    super(message, 'CONTRACT_ERROR');
+    this.name = 'AlreadyClaimedError';
+  }
+}
+
+/**
+ * Map a raw contract failure to a typed SDK error (issue #931).
+ * `Error(Contract, #12)` is recognised as AlreadyClaimedError.
+ */
+export function mapContractError(error: string | undefined, errorCode?: number): TrustFlowError {
+  if (errorCode === 12 || /Error\(Contract, #12\)/.test(error ?? '')) {
+    return new AlreadyClaimedError();
+  }
+  return TrustFlowError.wrap(error ?? 'Contract call failed', 'CONTRACT_ERROR');
+}
