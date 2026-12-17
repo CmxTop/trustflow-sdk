@@ -126,7 +126,23 @@ export async function retry<T>(
       return await fn(attempt);
     } catch (e) {
       lastErr = e;
-      const retryable = shouldRetry ? shouldRetry(e, attempt) : true;
+      // Validation/type errors from argument encoding are deterministic
+      // client-side mistakes (#921): never retry them, even when the call
+      // site omitted `shouldRetry` and would otherwise retry every failure.
+      const rec = e as { name?: string; code?: string } | null;
+      const name = rec?.name;
+      const isClientSideTypeError = name === 'TypeError' || name === 'RangeError';
+      const isValidationCode =
+        typeof rec?.code === 'string' &&
+        (rec.code === 'VALIDATION_ERROR' ||
+          rec.code === 'INVALID_CONTRACT_CALL' ||
+          rec.code === 'INVALID_CONFIG');
+      const retryable =
+        isClientSideTypeError || isValidationCode
+          ? false
+          : shouldRetry
+            ? shouldRetry(e, attempt)
+            : true;
       const willRetry = retryable && attempt < attempts;
       const delay = willRetry ? applyJitter(delayStrategy(attempt, e), jitter ?? false) : 0;
       if (onRetry) {
