@@ -1130,6 +1130,9 @@ Import offline test doubles and helpers:
 
 ```typescript
 import {
+  createMockTrustFlowClient,
+  createMockEscrowClient,
+  createMockJurorClient,
   createMockHorizonServer,
   createMockSorobanServer,
   MockWalletAdapter,
@@ -1142,6 +1145,11 @@ import {
 ```
 
 See [docs/TESTING.md](./TESTING.md) for full usage examples.
+
+## Utilities & Event Emitter
+
+- `deepEqual(a: unknown, b: unknown): boolean` — deep structural equality helper with explicit support for `bigint` primitives, boxed `BigInt` objects, `NaN`, arrays, plain objects, `Date`, `RegExp`, `Map`, `Set`, TypedArrays, and circular references. Exported from both `@trustflow/sdk` and `@trustflow/sdk/utils`.
+- `TrustFlowEventEmitter<TEvents>` / `TrustFlowEventListener<TPayload>` — typed event emitter (`on`, `once`, `off`, `emit`, `listenerCount`, `removeAllListeners`) where `.off(event, listener)` safely cancels listeners registered via `.once(event, listener)` using the original listener reference. `EscrowMonitor.once(type, handler)` provides the same `.once()` / `.off()` semantics.
 
 ## Gig Search & Filter Options
 

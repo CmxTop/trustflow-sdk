@@ -243,6 +243,21 @@ export class AlreadyClaimedError extends TrustFlowError {
 }
 
 /**
+ * Thrown when `createAccount` is asked to create an address that already
+ * exists on-chain, so the caller can retry safely without submitting a
+ * create-account operation Horizon would reject.
+ */
+export class AccountAlreadyExistsError extends TrustFlowError {
+  readonly publicKey: string;
+
+  constructor(publicKey: string) {
+    super(`Account ${publicKey} already exists on-chain`, 'VALIDATION_ERROR', undefined, 'publicKey');
+    this.name = 'AccountAlreadyExistsError';
+    this.publicKey = publicKey;
+  }
+}
+
+/**
  * Map a raw contract failure to a typed SDK error (issue #931).
  * `Error(Contract, #12)` is recognised as AlreadyClaimedError.
  */

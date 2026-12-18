@@ -27,4 +27,14 @@ export {
   encodeMilestoneIndices,
   type MilestoneCancellationInfo,
 } from './cancel';
+export {
+  getMilestoneStatus,
+  InvalidMilestoneIndexError,
+  type MilestoneStatusEntry,
+} from './milestones';
+export {
+  splitEscrowAmount,
+  type SplitRecipient,
+  type SplitRecipientAmount,
+} from './split';
 export { TrustFlowError } from '../errors';

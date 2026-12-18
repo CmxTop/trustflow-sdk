@@ -565,6 +565,19 @@ export class SorobanSpec {
   }
 
   /**
+   * Builds the standard unknown-method error, listing every method the
+   * loaded spec actually contains so typos are easy to spot.
+   */
+  private methodNotFound(methodName: string): TrustFlowError {
+    const available = [...this.functions.keys()].sort();
+    const list = available.length > 0 ? available.join(', ') : '(none)';
+    return new TrustFlowError(
+      `Method '${methodName}' not found in Soroban contract spec. Available methods: ${list}`,
+      'INVALID_CONTRACT_CALL',
+    );
+  }
+
+  /**
    * Encodes JS function parameters into an array of Soroban `xdr.ScVal` objects.
    *
    * Arguments are validated, never coerced: a missing, misspelled or extra named argument, a
@@ -581,10 +594,7 @@ export class SorobanSpec {
   encodeArgs(methodName: string, args: Record<string, unknown> | unknown[]): xdr.ScVal[] {
     const fnSpec = this.getFunction(methodName);
     if (!fnSpec) {
-      throw new TrustFlowError(
-        `Method '${methodName}' not found in Soroban contract spec`,
-        'INVALID_CONTRACT_CALL',
-      );
+      throw this.methodNotFound(methodName);
     }
 
     let argsArray: unknown[];
@@ -916,10 +926,7 @@ export class SorobanSpec {
   decodeReturnValue(methodName: string, scVal: xdr.ScVal | string | Uint8Array | Buffer): unknown {
     const fnSpec = this.functions.get(methodName);
     if (!fnSpec) {
-      throw new TrustFlowError(
-        `Method '${methodName}' not found in Soroban contract spec`,
-        'INVALID_CONTRACT_CALL',
-      );
+      throw this.methodNotFound(methodName);
     }
     const val: xdr.ScVal =
       typeof scVal === 'string' || scVal instanceof Uint8Array || Buffer.isBuffer(scVal)

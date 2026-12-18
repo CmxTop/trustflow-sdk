@@ -178,6 +178,8 @@ function withConnectTimeout<T>(promise: Promise<T>, ms: number, what: string): P
  * that pending attempt's promise, so the wallet prompts only once and every
  * caller sees the same result or error. Once the attempt settles, the next call
  * starts a new one, so a retry after a rejection prompts again.
+ * @param type - Wallet to connect, defaults to `'freighter'`
+ * @param options - `onAccountChange` to be told when the Freighter account changes
  */
 export function connectWallet(
   type: WalletType = 'freighter',
@@ -193,15 +195,8 @@ export function connectWallet(
   return attempt;
 }
 
-/**
- * Opens a wallet connection. Split from {@link connectWallet} so overlapping
- * calls share one attempt (#741).
- *
- * @param type - Wallet to connect, defaults to `'freighter'`
- * @param options - `onAccountChange` to be told when the Freighter account changes
- */
 async function openWalletConnection(
-  type: WalletType = 'freighter',
+  type: WalletType,
   options: ConnectWalletOptions = {},
 ): Promise<WalletConnection> {
   // A new connection supersedes the previous one, so never stack a second listener (#737).
