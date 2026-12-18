@@ -12,3 +12,12 @@ export {
   destroyPoolAgent,
 } from '../utils/connection-pool';
 export { TrustFlowError } from '../errors';
+export {
+  NodeKeychainCredentialProvider,
+  KeytarBackend,
+} from './keychain';
+export type {
+  KeychainBackend,
+  KeychainLoadResult,
+  KeychainWriteResult,
+} from './keychain';
