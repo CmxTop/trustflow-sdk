@@ -86,6 +86,28 @@ export function buildReleaseArgs(escrowId: string, caller: string): unknown[] {
 }
 
 /**
+ * Encodes args for `release_milestones(escrow_id, caller, milestone_indices)`.
+ *
+ * @param escrowId - Escrow identifier
+ * @param caller   - Address authorised to release milestones
+ * @param milestoneIndexes - Pre-validated non-negative integer milestone indices
+ */
+export function buildReleaseMilestonesArgs(
+  escrowId: string,
+  caller: string,
+  milestoneIndexes: number[],
+): unknown[] {
+  assertEscrowId(escrowId);
+  assertStellarAddress(caller, 'caller');
+  const elements = milestoneIndexes.map((idx) => nativeToScVal(idx, { type: 'u32' }));
+  return [
+    nativeToScVal(escrowId, { type: 'string' }),
+    new Address(caller).toScVal(),
+    nativeToScVal(elements),
+  ];
+}
+
+/**
  * Encodes a beneficiary's withdrawal of already-cleared escrow funds.
  *
  * Distinct from `buildReleaseArgs`: release is the depositor/authoriser moving
