@@ -128,3 +128,71 @@ export function configureAxiosConnectionPool(instance: AxiosInstance, config?: P
   instance.defaults.httpsAgent = httpsAgent;
   configuredAgents.set(instance, { httpAgent, httpsAgent });
 }
+
+/**
+ * Process-wide shared keep-alive agent pair.
+ *
+ * All `TrustFlowClient` instances created in the same Node process share these
+ * agents by default (via {@link applySharedAgents}), so TCP connections are
+ * reused across clients rather than each client opening its own pool.  The
+ * agents are created lazily on first access and are never destroyed
+ * automatically — call {@link destroySharedAgents} at process exit or in tests
+ * that need a clean slate.
+ */
+let _sharedHttp: HttpAgent | undefined;
+let _sharedHttps: HttpsAgent | undefined;
+
+function getSharedHttpAgent(): HttpAgent {
+  if (!_sharedHttp) {
+    _sharedHttp = createHttpAgent();
+  }
+  return _sharedHttp;
+}
+
+function getSharedHttpsAgent(): HttpsAgent {
+  if (!_sharedHttps) {
+    _sharedHttps = createHttpsAgent();
+  }
+  return _sharedHttps;
+}
+
+/**
+ * Applies the process-wide shared keep-alive agents to an axios instance.
+ *
+ * Call this once per `TrustFlowClient` (or any axios instance) created in a
+ * Node process to prevent each instance from opening its own TCP connection
+ * pool.  Existing per-instance agents installed by
+ * {@link configureAxiosConnectionPool} are **not** destroyed — this helper is
+ * intended for instances that have no agent configured yet.
+ *
+ * @param instance - The axios instance to configure
+ *
+ * @example
+ * ```typescript
+ * import { createApiHttpClient } from '@trustflow/sdk/utils';
+ * import { applySharedAgents } from '@trustflow/sdk/node';
+ *
+ * const http = createApiHttpClient({ baseURL: 'https://api.trustflow.xyz' });
+ * applySharedAgents(http);
+ * ```
+ */
+export function applySharedAgents(instance: AxiosInstance): void {
+  instance.defaults.httpAgent = getSharedHttpAgent();
+  instance.defaults.httpsAgent = getSharedHttpsAgent();
+}
+
+/**
+ * Destroys the process-wide shared agents and removes them from the pool
+ * registry.  Subsequent calls to {@link applySharedAgents} will create a new
+ * pair.  Useful in tests or at process exit to release sockets cleanly.
+ */
+export function destroySharedAgents(): void {
+  if (_sharedHttp) {
+    destroyPoolAgent(_sharedHttp);
+    _sharedHttp = undefined;
+  }
+  if (_sharedHttps) {
+    destroyPoolAgent(_sharedHttps);
+    _sharedHttps = undefined;
+  }
+}
