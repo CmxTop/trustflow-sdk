@@ -83,9 +83,9 @@ export class ProfileClient {
 
     this.http = createApiHttpClient({
       baseURL: this.apiUrl,
-      timeoutMs: options.timeoutMs,
+      timeoutMs: options.timeoutMs ?? (config?.timeoutMs),
       retry: options.retry,
-      interceptors: options.interceptors,
+      interceptors: options.interceptors ?? config?.interceptors,
       additionalHeaders: {
         Authorization: `Bearer ${this.token}`,
       },

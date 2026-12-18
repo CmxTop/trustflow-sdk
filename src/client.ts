@@ -479,7 +479,10 @@ export class TrustFlowClient {
     if (!this.apiBaseUrl) {
       return { compatible: true, serverVersion: 'N/A', clientVersion: this.apiVersion };
     }
-    const result = await negotiateApiVersion(this.apiBaseUrl, { clientVersion: this.apiVersion });
+    const result = await negotiateApiVersion(this.apiBaseUrl, {
+      clientVersion: this.apiVersion,
+      timeoutMs: this.timeoutMs,
+    });
     return {
       compatible: result.compatible,
       serverVersion: result.serverVersion,
