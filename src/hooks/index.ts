@@ -30,4 +30,6 @@ export type {
 // Like the other hooks it ships only from the `@trustflow/sdk/react` subpath,
 // not the package root, so non-React consumers aren't forced to install
 // `react` (#81).
+export { useEscrowStatus } from './useEscrowStatus';
+export type { UseEscrowStatusOptions, UseEscrowStatusResult } from './useEscrowStatus';
 export { TrustFlowError } from '../errors';

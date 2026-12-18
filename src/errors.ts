@@ -33,7 +33,9 @@ export type TrustFlowErrorCode =
   | 'STORAGE_GATEWAY_ERROR'
   | 'INVALID_EXPIRATION'
   | 'ENCRYPTION_ERROR'
-  | 'DECRYPTION_ERROR';
+  | 'DECRYPTION_ERROR'
+  | 'VOTING_WINDOW_CLOSED'
+  | 'STORAGE_QUOTA_EXCEEDED';
 
 export class TrustFlowError extends Error {
   readonly code: TrustFlowErrorCode;
@@ -210,4 +212,75 @@ export class TrustFlowError extends Error {
       : `Invalid expiration: ${detail}`;
     return new TrustFlowError(message, 'INVALID_EXPIRATION', cause, field);
   }
+
+  static votingWindowClosed(disputeId: string, detail?: string): TrustFlowError {
+    const reason = detail ? `: ${detail}` : '';
+    return new TrustFlowError(
+      `Voting window for dispute ${disputeId} has closed${reason}`,
+      'VOTING_WINDOW_CLOSED',
+    );
+  }
+
+  static storageQuotaExceeded(key?: string, cause?: unknown): TrustFlowError {
+    const target = key ? ` while writing "${key}"` : '';
+    return new TrustFlowError(
+      `Browser storage quota exceeded${target}. Free storage space or configure an in-memory/custom session adapter via configureSessionStorage().`,
+      'STORAGE_QUOTA_EXCEEDED',
+      cause,
+    );
+  }
+}
+
+/**
+ * Thrown when the user rejects a wallet connection or signing prompt.
+ * Also thrown when a wallet extension never settles after a rejection
+ * (no reject event) and the SDK's timeout fallback fires (#935).
+ */
+export class UserRejectedError extends TrustFlowError {
+  constructor(message = 'User rejected wallet request', cause?: unknown) {
+    super(message, 'USER_REJECTED', cause);
+    this.name = 'UserRejectedError';
+  }
+}
+
+/**
+ * Thrown when a juror reward (or similar one-shot claim) was already claimed.
+ * Maps contract error `Error(Contract, #12)`.
+ */
+export class AlreadyClaimedError extends TrustFlowError {
+  constructor(message = 'Reward already claimed') {
+    super(message, 'CONTRACT_ERROR');
+    this.name = 'AlreadyClaimedError';
+  }
+}
+
+/**
+ * Thrown when `createAccount` is asked to create an address that already
+ * exists on-chain, so the caller can retry safely without submitting a
+ * create-account operation Horizon would reject.
+ */
+export class AccountAlreadyExistsError extends TrustFlowError {
+  readonly publicKey: string;
+
+  constructor(publicKey: string) {
+    super(
+      `Account ${publicKey} already exists on-chain`,
+      'VALIDATION_ERROR',
+      undefined,
+      'publicKey',
+    );
+    this.name = 'AccountAlreadyExistsError';
+    this.publicKey = publicKey;
+  }
+}
+
+/**
+ * Map a raw contract failure to a typed SDK error (issue #931).
+ * `Error(Contract, #12)` is recognised as AlreadyClaimedError.
+ */
+export function mapContractError(error: string | undefined, errorCode?: number): TrustFlowError {
+  if (errorCode === 12 || /Error\(Contract, #12\)/.test(error ?? '')) {
+    return new AlreadyClaimedError();
+  }
+  return TrustFlowError.wrap(error ?? 'Contract call failed', 'CONTRACT_ERROR');
 }

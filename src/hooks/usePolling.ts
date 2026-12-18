@@ -93,7 +93,7 @@ export function usePolling<T>(
     const run = async () => {
       clearTimer();
       try {
-        const next = await fetchRef.current();
+        const next = (await fetchRef.current()) as T;
         if (generation !== generationRef.current) return;
         setData((prev) => (prev === undefined ? next : replaceEqualDeep(prev, next)));
         setError(null);

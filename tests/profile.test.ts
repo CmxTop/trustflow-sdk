@@ -284,6 +284,9 @@ describe('ProfileClient', () => {
       await client.getProfile(ADDRESS);
 
       expect(mockHttpGet).toHaveBeenCalledTimes(2);
+    });
+  });
+
   // ── searchProfiles (#751) ─────────────────────────────────────────────────
   describe('searchProfiles', () => {
     it('returns search results for a plain query', async () => {
@@ -380,6 +383,126 @@ describe('ProfileClient', () => {
       expect(result.ok).toBe(false);
       if (!result.ok) {
         expect(result.error).toMatch(/Network error/);
+      }
+    });
+
+    it('rejects queries shorter than the minimum length (#943)', async () => {
+      const client = new ProfileClient('http://api', 'tok');
+
+      for (const q of ['', ' ', 'a', ' a ']) {
+        const result = await client.searchProfiles({ q });
+        expect(result.ok).toBe(false);
+        if (!result.ok) {
+          expect(result.error).toMatch(/at least 2 characters/);
+        }
+      }
+      expect(mockHttpGet).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('updateProfile empty displayName (#940)', () => {
+    it('rejects an empty displayName instead of sending a silent no-op', async () => {
+      const client = new ProfileClient('http://api', 'tok');
+      const result = await client.updateProfile(ADDRESS, { displayName: '' });
+
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.error).toMatch(/non-empty/);
+        expect(result.error).toMatch(/displayName/);
+      }
+      expect(mockHttpPut).not.toHaveBeenCalled();
+    });
+
+    it('still accepts a non-empty displayName', async () => {
+      mockHttpPut.mockResolvedValueOnce({ data: { address: ADDRESS, displayName: 'Ada' } });
+
+      const client = new ProfileClient('http://api', 'tok');
+      const result = await client.updateProfile(ADDRESS, { displayName: 'Ada' });
+
+      expect(result.ok).toBe(true);
+      expect(mockHttpPut).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('getReputationBreakdown (#941)', () => {
+    it('returns the breakdown on success', async () => {
+      mockHttpGet.mockResolvedValueOnce({
+        data: { overall: 80, categories: { delivery: 90 } },
+      });
+
+      const client = new ProfileClient('http://api', 'tok');
+      const result = await client.getReputationBreakdown(ADDRESS);
+
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.data.overall).toBe(80);
+      }
+      expect(mockHttpGet).toHaveBeenCalledWith(`/profiles/${ADDRESS}/reputation/breakdown`);
+    });
+
+    it('maps 404 to a clear backend-version mismatch error', async () => {
+      mockHttpGet.mockRejectedValueOnce({ response: { status: 404, statusText: 'Not Found' } });
+
+      const client = new ProfileClient('http://api', 'tok');
+      const result = await client.getReputationBreakdown(ADDRESS);
+
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.error).toMatch(/newer backend version/i);
+        expect(result.error).not.toMatch(/^Network error/);
+      }
+    });
+
+    it('rejects an invalid Stellar address without calling the API', async () => {
+      const client = new ProfileClient('http://api', 'tok');
+      const result = await client.getReputationBreakdown('not-a-stellar-address');
+
+      expect(result.ok).toBe(false);
+      expect(mockHttpGet).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('uploadAvatar (#942)', () => {
+    it('rejects an empty file without calling the API', async () => {
+      const client = new ProfileClient('http://api', 'tok');
+      const result = await client.uploadAvatar(ADDRESS, new Uint8Array(0));
+
+      expect(result.ok).toBe(false);
+      expect(mockHttpPost).not.toHaveBeenCalled();
+    });
+
+    it('uploads a small image and returns the avatar URL', async () => {
+      mockHttpPost.mockResolvedValueOnce({ data: { avatarUrl: 'https://cdn.example/a.jpg' } });
+
+      const client = new ProfileClient('http://api', 'tok');
+      const result = await client.uploadAvatar(ADDRESS, new Uint8Array([1, 2, 3, 4]));
+
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.data.avatarUrl).toBe('https://cdn.example/a.jpg');
+      }
+      expect(mockHttpPost).toHaveBeenCalledTimes(1);
+      const [url] = mockHttpPost.mock.calls[0];
+      expect(url).toBe(`/profiles/${ADDRESS}/avatar`);
+    });
+
+    it('rejects an invalid Stellar address without calling the API', async () => {
+      const client = new ProfileClient('http://api', 'tok');
+      const result = await client.uploadAvatar('not-a-stellar-address', new Uint8Array([1]));
+
+      expect(result.ok).toBe(false);
+      expect(mockHttpPost).not.toHaveBeenCalled();
+    });
+
+    it('returns an error when the backend omits the avatar URL', async () => {
+      mockHttpPost.mockResolvedValueOnce({ data: {} });
+
+      const client = new ProfileClient('http://api', 'tok');
+      const result = await client.uploadAvatar(ADDRESS, new Uint8Array([1, 2, 3]));
+
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.error).toMatch(/avatar URL/);
       }
     });
   });

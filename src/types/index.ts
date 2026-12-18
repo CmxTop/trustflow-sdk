@@ -63,6 +63,8 @@ export interface Dispute {
   createdAt?: number | string;
   resolvedAt?: number | string;
   jurorCount?: number;
+  /** UNIX ms timestamp when the dispute's voting window closes. */
+  votingEndsAt?: number | string;
 }
 
 /** Standard result envelope for SDK operations. */

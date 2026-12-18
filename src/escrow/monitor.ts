@@ -168,6 +168,7 @@ export interface TopicFilter {
 
 export class EscrowMonitor {
   private handlers = new Map<string, Set<EventHandler>>();
+  private onceWrappers = new Map<string, Map<EventHandler, Set<EventHandler>>>();
   private topicFilters: TopicFilter[] = [];
   private pollingInterval?: ReturnType<typeof setInterval>;
   private resilientTimer?: ReturnType<typeof setTimeout>;
@@ -227,17 +228,98 @@ export class EscrowMonitor {
   }
 
   /**
-   * Remove a handler registered with {@link EscrowMonitor.on}. Mirrors its
-   * overloads, so a handler is removed with the same literal it was added
-   * with — no cast for a narrowed registration (#287).
+   * Register a one-time handler for `type`, narrowed to that event's payload.
+   *
+   * The handler is automatically removed before it runs on the first matching
+   * event, and can also be cancelled before firing via {@link EscrowMonitor.off}
+   * using the original `handler` reference (#807).
+   *
+   * @param type - Event name literal, `'*'` wildcard, or {@link MonitorEventName}
+   * @param handler - Callback invoked at most once for the matching event
+   * @returns `this` for chaining
+   *
+   * @example
+   * ```ts
+   * const onCreated = (e: ParsedEventForType<'escrow_created'>) => console.log(e.data.escrowId);
+   * monitor.once('escrow_created', onCreated);
+   * monitor.off('escrow_created', onCreated); // cancels before delivery
+   * ```
+   */
+  once<T extends TrustFlowEventType>(type: T, handler: EventHandlerFor<T>): this;
+  once(type: '*', handler: EventHandler): this;
+  /** @deprecated See the matching note on {@link EscrowMonitor.on}. */
+  once<T extends string>(
+    type: string extends T ? T : MonitorEventName,
+    handler: EventHandler,
+  ): this;
+  once(type: MonitorEventName | string, handler: EventHandler): this {
+    const wrapper: EventHandler = (event) => {
+      this.removeOnceWrapper(type, handler, wrapper);
+      return handler(event);
+    };
+
+    let byHandler = this.onceWrappers.get(type);
+    if (!byHandler) {
+      byHandler = new Map();
+      this.onceWrappers.set(type, byHandler);
+    }
+    let wrappers = byHandler.get(handler);
+    if (!wrappers) {
+      wrappers = new Set();
+      byHandler.set(handler, wrappers);
+    }
+    wrappers.add(wrapper);
+
+    this.on(type as string, wrapper);
+    return this;
+  }
+
+  /**
+   * Remove a handler registered with {@link EscrowMonitor.on} or
+   * {@link EscrowMonitor.once}. Mirrors their overloads, so a handler is
+   * removed with the same literal it was added with — no cast for a narrowed
+   * registration (#287, #807).
+   *
+   * Safe and idempotent when called after a `once` handler has already fired
+   * or when invoked multiple times.
    */
   off<T extends TrustFlowEventType>(type: T, handler: EventHandlerFor<T>): this;
   off(type: '*', handler: EventHandler): this;
   /** @deprecated See the matching note on {@link EscrowMonitor.on}. */
   off<T extends string>(type: string extends T ? T : MonitorEventName, handler: EventHandler): this;
   off(type: MonitorEventName | string, handler: EventHandler): this {
-    this.handlers.get(type)?.delete(handler);
+    const typeHandlers = this.handlers.get(type);
+    typeHandlers?.delete(handler);
+
+    const byHandler = this.onceWrappers.get(type);
+    const wrappers = byHandler?.get(handler);
+    if (wrappers) {
+      for (const wrapper of wrappers) {
+        typeHandlers?.delete(wrapper);
+      }
+      byHandler!.delete(handler);
+      if (byHandler!.size === 0) {
+        this.onceWrappers.delete(type);
+      }
+    }
+
     return this;
+  }
+
+  private removeOnceWrapper(type: string, handler: EventHandler, wrapper: EventHandler): void {
+    this.handlers.get(type)?.delete(wrapper);
+    const byHandler = this.onceWrappers.get(type);
+    if (!byHandler) return;
+    const wrappers = byHandler.get(handler);
+    if (wrappers) {
+      wrappers.delete(wrapper);
+      if (wrappers.size === 0) {
+        byHandler.delete(handler);
+      }
+    }
+    if (byHandler.size === 0) {
+      this.onceWrappers.delete(type);
+    }
   }
 
   /**
@@ -339,7 +421,10 @@ export class EscrowMonitor {
         if (filter.topicIndex === 2) return data.sender === filter.value;
         if (filter.topicIndex === 3) return data.recipient === filter.value;
       }
-      if ((event.type === 'escrow_funded' || event.type === 'escrow_cancelled') && 'data' in event) {
+      if (
+        (event.type === 'escrow_funded' || event.type === 'escrow_cancelled') &&
+        'data' in event
+      ) {
         const data = event.data as Record<string, unknown>;
         if (filter.topicIndex === 1) return data.escrowId === filter.value;
         if (filter.topicIndex === 2) return data.sender === filter.value;
@@ -616,6 +701,7 @@ export class EscrowMonitor {
 
   unsubscribeAll(): void {
     this.handlers.clear();
+    this.onceWrappers.clear();
   }
 
   destroy(): void {

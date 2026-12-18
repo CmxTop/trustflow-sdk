@@ -281,6 +281,85 @@ function parseBytes(val: unknown, path: string): Buffer {
  * Parser and validator for Soroban Contract Specification (XDR spec entries).
  * Converts JavaScript values to/from Soroban `xdr.ScVal` types according to contract ABIs.
  */
+/**
+ * Outcome of comparing a freshly fetched spec against the locally cached
+ * content hash (#919).
+ *
+ * - `first-fetch`: no cached hash (fresh install or cleared cache) — this is
+ *   NOT an upgrade, just an unknown baseline.
+ * - `unchanged`: cached hash matches the new spec.
+ * - `upgrade`: cached hash exists and differs — a genuine on-chain upgrade.
+ */
+export type SpecUpgradeStatus = 'first-fetch' | 'unchanged' | 'upgrade';
+
+/**
+ * In-memory content-hash store keyed by `{network}:{contractId}` so that the
+ * same contract ID on different networks (e.g. a dev tool that switches between
+ * mainnet and testnet) never serves the wrong network's cached spec (#1000).
+ */
+const specContentHashes = new Map<string, string>();
+
+/**
+ * Computes a stable content hash for a parsed spec so upgrades can be
+ * distinguished from a merely-cleared local cache (#919).
+ */
+export function computeSpecContentHash(entries: xdr.ScSpecEntry[]): string {
+  try {
+    const joined = entries
+      .map((e) => {
+        try {
+          return e.toXDR('base64');
+        } catch {
+          return String(e);
+        }
+      })
+      .join('|');
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < joined.length; i++) {
+      hash ^= joined.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
+    return (hash >>> 0).toString(16).padStart(8, '0');
+  } catch {
+    return 'unknown';
+  }
+}
+
+/**
+ * Records the content hash for a contract's spec and reports whether the
+ * spec changed relative to the previous cached hash.
+ *
+ * The cache key is `{network}:{contractId}` so that switching the client's
+ * network (e.g. mainnet → testnet) with the same contract ID never serves a
+ * stale spec from the other network (#1000).
+ *
+ * A missing prior hash means the local cache was cleared (or this is the
+ * first fetch) and must be reported as `first-fetch`, never as an upgrade
+ * (#919).
+ */
+export function recordAndDetectSpecUpgrade(
+  contractId: string,
+  entries: xdr.ScSpecEntry[],
+  network?: string,
+): { status: SpecUpgradeStatus; previousHash?: string; contentHash: string } {
+  const cacheKey = network ? `${network}:${contractId}` : contractId;
+  const contentHash = computeSpecContentHash(entries);
+  const previousHash = specContentHashes.get(cacheKey);
+  specContentHashes.set(cacheKey, contentHash);
+  if (previousHash === undefined) {
+    return { status: 'first-fetch', contentHash };
+  }
+  return {
+    status: previousHash === contentHash ? 'unchanged' : 'upgrade',
+    previousHash,
+    contentHash,
+  };
+}
+
+/** Clears cached spec hashes (e.g. for tests). */
+export function clearSpecContentHashes(): void {
+  specContentHashes.clear();
+}
 export class SorobanSpec {
   readonly entries: xdr.ScSpecEntry[];
   readonly functions: Map<string, SpecFunction> = new Map();
@@ -295,6 +374,10 @@ export class SorobanSpec {
    * @param specEntries - Array or single Soroban spec entry (XDR base64/hex strings, ScSpecEntry
    * objects, or Buffers). Entries from a second copy of `@stellar/stellar-sdk` are accepted
    * as long as they expose `toXDR()`.
+   * @param contractId - Optional contract ID, used to detect on-chain spec upgrades (#919).
+   * @param network - Optional network identifier (e.g. `'TESTNET'`, `'MAINNET'`). When supplied
+   *   the upgrade-detection cache is keyed by `{network}:{contractId}` so that the same contract
+   *   ID on different networks never serves a stale cached spec (#1000).
    * @throws {TrustFlowError} `INVALID_CONTRACT_CALL` naming the index of any entry that is
    * not a supported type or cannot be decoded
    */
@@ -305,10 +388,25 @@ export class SorobanSpec {
       | string
       | Uint8Array
       | Buffer,
+    contractId?: string,
+    network?: string,
   ) {
     const list = Array.isArray(specEntries) ? specEntries : [specEntries];
     this.entries = this.parseEntries(list);
     this.indexEntries();
+    if (contractId) {
+      const detection = recordAndDetectSpecUpgrade(contractId, this.entries, network);
+      if (detection.status === 'upgrade') {
+        console.warn(
+          '[trustflow] contract upgrade detected for ' +
+            contractId +
+            ': spec content hash changed from ' +
+            detection.previousHash +
+            ' to ' +
+            detection.contentHash,
+        );
+      }
+    }
   }
 
   /**
@@ -390,7 +488,8 @@ export class SorobanSpec {
           f.valueOf = () => str;
           return f as unknown as string & { (): { toString(): string } };
         };
-        const inputs = fn.inputs().map((i) => ({
+        const rawInputs = fn.inputs() ?? [];
+        const inputs = (Array.isArray(rawInputs) ? rawInputs : []).map((i) => ({
           name: i.name().toString(),
           doc: i.doc().toString(),
           type: i.type(),
@@ -400,7 +499,7 @@ export class SorobanSpec {
           doc: fn.doc().toString(),
           inputs,
           parameters: inputs,
-          outputs: fn.outputs(),
+          outputs: fn.outputs() ?? [],
         };
         this.functions.set(fnName, specFn);
       } else if (kind === 'scSpecEntryUdtStructV0') {
@@ -481,6 +580,19 @@ export class SorobanSpec {
   }
 
   /**
+   * Builds the standard unknown-method error, listing every method the
+   * loaded spec actually contains so typos are easy to spot.
+   */
+  private methodNotFound(methodName: string): TrustFlowError {
+    const available = [...this.functions.keys()].sort();
+    const list = available.length > 0 ? available.join(', ') : '(none)';
+    return new TrustFlowError(
+      `Method '${methodName}' not found in Soroban contract spec. Available methods: ${list}`,
+      'INVALID_CONTRACT_CALL',
+    );
+  }
+
+  /**
    * Encodes JS function parameters into an array of Soroban `xdr.ScVal` objects.
    *
    * Arguments are validated, never coerced: a missing, misspelled or extra named argument, a
@@ -497,10 +609,7 @@ export class SorobanSpec {
   encodeArgs(methodName: string, args: Record<string, unknown> | unknown[]): xdr.ScVal[] {
     const fnSpec = this.getFunction(methodName);
     if (!fnSpec) {
-      throw new TrustFlowError(
-        `Method '${methodName}' not found in Soroban contract spec`,
-        'INVALID_CONTRACT_CALL',
-      );
+      throw this.methodNotFound(methodName);
     }
 
     let argsArray: unknown[];
@@ -832,10 +941,7 @@ export class SorobanSpec {
   decodeReturnValue(methodName: string, scVal: xdr.ScVal | string | Uint8Array | Buffer): unknown {
     const fnSpec = this.functions.get(methodName);
     if (!fnSpec) {
-      throw new TrustFlowError(
-        `Method '${methodName}' not found in Soroban contract spec`,
-        'INVALID_CONTRACT_CALL',
-      );
+      throw this.methodNotFound(methodName);
     }
     const val: xdr.ScVal =
       typeof scVal === 'string' || scVal instanceof Uint8Array || Buffer.isBuffer(scVal)

@@ -1130,6 +1130,9 @@ Import offline test doubles and helpers:
 
 ```typescript
 import {
+  createMockTrustFlowClient,
+  createMockEscrowClient,
+  createMockJurorClient,
   createMockHorizonServer,
   createMockSorobanServer,
   MockWalletAdapter,
@@ -1143,11 +1146,26 @@ import {
 
 See [docs/TESTING.md](./TESTING.md) for full usage examples.
 
+## Utilities & Event Emitter
+
+- `deepEqual(a: unknown, b: unknown): boolean` — deep structural equality helper with explicit support for `bigint` primitives, boxed `BigInt` objects, `NaN`, arrays, plain objects, `Date`, `RegExp`, `Map`, `Set`, TypedArrays, and circular references. Exported from both `@trustflow/sdk` and `@trustflow/sdk/utils`.
+- `TrustFlowEventEmitter<TEvents>` / `TrustFlowEventListener<TPayload>` — typed event emitter (`on`, `once`, `off`, `emit`, `listenerCount`, `removeAllListeners`) where `.off(event, listener)` safely cancels listeners registered via `.once(event, listener)` using the original listener reference. `EscrowMonitor.once(type, handler)` provides the same `.once()` / `.off()` semantics.
+
 ## Gig Search & Filter Options
 
 `client.getGigs(params)` supports the following query filters:
 - `cursor` — Pagination cursor
 - `limit` — Maximum items per page (positive integer <= 100)
+
+## Session Storage & Schema-Versioned Cache (`#787`, `#788`, `#789`, `#791`)
+
+- `SessionStorageAdapter` / `StorageAdapter` — storage adapter interface (`get`, `set`, `remove`, optional `isAvailable?(): boolean`).
+- `LocalStorageAdapter` — browser `localStorage` adapter with lazy global resolution, availability probing, and `LocalStorageAdapterOptions` (`onQuotaExceeded?: QuotaExceededStrategy`, `'throw'` | `'memory-fallback'`).
+- `InMemoryStorageAdapter` — process-lifetime in-memory `StorageAdapter` fallback for SSR/Node/restricted contexts.
+- `isStorageAvailable(adapter?: SessionStorageAdapter): boolean` — probes whether the given adapter (or default browser `localStorage`) is usable without throwing.
+- `isQuotaExceededError(error: unknown): boolean` — detects browser Web Storage quota exhaustion errors (`QuotaExceededError` / `NS_ERROR_DOM_QUOTA_REACHED`).
+- `IndexedDBCacheAdapter<T>` — schema-versioned IndexedDB cache adapter configured via `IndexedDBCacheAdapterOptions<T>` (`schemaVersion`, optional `migrations` of type `CacheSchemaMigrator`, optional `validate` of type `CacheValueValidator<T>`, `defaultTtlMs`). Stores `VersionedCacheEnvelope<T>` entries and safely migrates or evicts incompatible/legacy entries on read without throwing.
+- See [docs/spikes/issue-791-browser-storage-encryption.md](./spikes/issue-791-browser-storage-encryption.md) for the browser storage encryption threat-model analysis.
 - `status` — Filter by escrow status
 - `depositor` — Filter by depositor Stellar address
 - `beneficiary` — Filter by beneficiary Stellar address
