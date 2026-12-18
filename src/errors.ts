@@ -54,6 +54,8 @@ export class TrustFlowError extends Error {
     this.cause = cause;
     this.field = field;
     this.issues = issues;
+    // Preserve instanceof across Promise boundaries and ES5-targeting bundlers
+    Object.setPrototypeOf(this, TrustFlowError.prototype);
   }
 
   static wrap(error: unknown, code: TrustFlowErrorCode = 'CONTRACT_ERROR'): TrustFlowError {
