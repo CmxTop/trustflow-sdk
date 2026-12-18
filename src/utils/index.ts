@@ -21,3 +21,4 @@ export * from './crypto';
 export * from './timeout';
 export * from './resource-fee';
 export * from './batch';
+export * from './deep-equal';

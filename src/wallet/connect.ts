@@ -129,24 +129,25 @@ const inFlightConnections = new Map<WalletType, Promise<WalletConnection>>();
  * that pending attempt's promise, so the wallet prompts only once and every
  * caller sees the same result or error. Once the attempt settles, the next call
  * starts a new one, so a retry after a rejection prompts again.
+ * @param type - Wallet to connect, defaults to `'freighter'`
+ * @param options - `onAccountChange` to be told when the Freighter account changes
  */
-export function connectWallet(type: WalletType = 'freighter'): Promise<WalletConnection> {
+export function connectWallet(
+  type: WalletType = 'freighter',
+  options: ConnectWalletOptions = {},
+): Promise<WalletConnection> {
   const pending = inFlightConnections.get(type);
   if (pending) return pending;
 
-  const attempt = openWalletConnection(type).finally(() => {
+  const attempt = openWalletConnection(type, options).finally(() => {
     inFlightConnections.delete(type);
   });
   inFlightConnections.set(type, attempt);
   return attempt;
 }
 
-async function openWalletConnection(type: WalletType): Promise<WalletConnection> {
- * @param type - Wallet to connect, defaults to `'freighter'`
- * @param options - `onAccountChange` to be told when the Freighter account changes
- */
-export async function connectWallet(
-  type: WalletType = 'freighter',
+async function openWalletConnection(
+  type: WalletType,
   options: ConnectWalletOptions = {},
 ): Promise<WalletConnection> {
   // A new connection supersedes the previous one, so never stack a second listener (#737).

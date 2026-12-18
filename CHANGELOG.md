@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### E2E polling resilience, type-safe client mocks, BigInt deep equality, and `.once()` / `.off()` listener removal (#794, #796, #801, #807)
+
+- Issue #794: Replaced the brittle 15s fixed retry loop in `tests/e2e/support/network.ts` with configurable timeout-based `eventually()` polling (default 60s with capped exponential backoff), added `getE2ETimeouts()` / `E2E_TIMEOUTS` / `parsePositiveIntEnv()` and `withE2ERetry()`, raised the default `jest.e2e.config.js` timeout to `180_000ms` (overridable via `E2E_TEST_TIMEOUT_MS`), and wired `jest.retryTimes` and configurable confirmation polling into `tests/e2e/trustflow.e2e.test.ts`.
+- Issue #796: Added framework-agnostic, type-safe client mock factories `createMockTrustFlowClient`, `createMockEscrowClient`, and `createMockJurorClient` (along with `PublicInterface`, `MockTrustFlowClient`, `MockEscrowClient`, and `MockJurorClient`) to `@trustflow/sdk/testing`, backed by `satisfies` checks and a compile-time drift guard (`tests/types/testing-mocks-drift.ts`). Fixed duplicate object keys in `createMockHorizonServer` and added Jest and Vitest examples to `docs/TESTING.md`.
+- Issue #801: Added `deepEqual()` (exported from `@trustflow/sdk` and `@trustflow/sdk/utils`) with explicit support for `bigint` primitives, boxed `BigInt` objects, `NaN`, `Date`, `RegExp`, `Map`, `Set`, TypedArrays, and circular references, and updated `replaceEqualDeep()` in `src/hooks/structuralSharing.ts` to preserve referential identity for `bigint` and boxed `BigInt` payloads.
+- Issue #807: Added typed `.once()` support to `EscrowMonitor` with internal wrapper tracking so `.off(type, handler)` cleanly removes one-time handlers before delivery and is an idempotent no-op after auto-fire, and exported `TrustFlowEventEmitter` (`TrustFlowEventListener`) with identical `.once()` / `.off()` guarantees.
+
 ### Transaction pipeline: duplicate submits, abort, fee-rejection bumps and progress (#765, #766, #767, #768)
 
 - Issue #765: A resubmitted envelope that the node rejects with `txBAD_SEQ` now resolves as success when a lookup shows an earlier broadcast of it landed. `submit()` returns that ledger, so an idempotent retry no longer throws. Before, `run()` treated the rejection as a stale sequence and rebuilt a new transaction, which could run the operation a second time. An envelope that is not on ledger keeps its `SUBMISSION_ERROR`.
