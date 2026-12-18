@@ -1,4 +1,10 @@
-export { createHttpAgent, createHttpsAgent, configureAxiosConnectionPool } from './agents';
+export {
+  createHttpAgent,
+  createHttpsAgent,
+  configureAxiosConnectionPool,
+  applySharedAgents,
+  destroySharedAgents,
+} from './agents';
 export type {
   PoolConfig,
   PoolStats,
@@ -12,3 +18,12 @@ export {
   destroyPoolAgent,
 } from '../utils/connection-pool';
 export { TrustFlowError } from '../errors';
+export {
+  NodeKeychainCredentialProvider,
+  KeytarBackend,
+} from './keychain';
+export type {
+  KeychainBackend,
+  KeychainLoadResult,
+  KeychainWriteResult,
+} from './keychain';
