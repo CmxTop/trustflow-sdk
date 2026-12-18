@@ -34,7 +34,8 @@ export type TrustFlowErrorCode =
   | 'INVALID_EXPIRATION'
   | 'ENCRYPTION_ERROR'
   | 'DECRYPTION_ERROR'
-  | 'VOTING_WINDOW_CLOSED';
+  | 'VOTING_WINDOW_CLOSED'
+  | 'STORAGE_QUOTA_EXCEEDED';
 
 export class TrustFlowError extends Error {
   readonly code: TrustFlowErrorCode;
@@ -217,6 +218,15 @@ export class TrustFlowError extends Error {
       'VOTING_WINDOW_CLOSED',
     );
   }
+
+  static storageQuotaExceeded(key?: string, cause?: unknown): TrustFlowError {
+    const target = key ? ` while writing "${key}"` : '';
+    return new TrustFlowError(
+      `Browser storage quota exceeded${target}. Free storage space or configure an in-memory/custom session adapter via configureSessionStorage().`,
+      'STORAGE_QUOTA_EXCEEDED',
+      cause,
+    );
+  }
 }
 
 /**
@@ -251,7 +261,12 @@ export class AccountAlreadyExistsError extends TrustFlowError {
   readonly publicKey: string;
 
   constructor(publicKey: string) {
-    super(`Account ${publicKey} already exists on-chain`, 'VALIDATION_ERROR', undefined, 'publicKey');
+    super(
+      `Account ${publicKey} already exists on-chain`,
+      'VALIDATION_ERROR',
+      undefined,
+      'publicKey',
+    );
     this.name = 'AccountAlreadyExistsError';
     this.publicKey = publicKey;
   }
