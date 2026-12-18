@@ -1,5 +1,6 @@
 # Wave close-out
 
+917, 916, 915, 914
 Real code fixes for #921, #920, #919, #918.
 
 - #921: retry helper and transient classifier no longer retry TypeError/RangeError or client-side argument/type/encoding mismatches
