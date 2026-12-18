@@ -209,6 +209,65 @@ describe('IPFSStorage.upload', () => {
     expect(storagePayload.tag).toBe('dGFn');
   });
 
+  describe('uploadFiles batch dedupe (#1005)', () => {
+    beforeEach(() => {
+      mockHttpPost.mockReset();
+    });
+    it('pins identical content once and returns one entry per input', async () => {
+      mockHttpPost.mockResolvedValue({ data: { cid: 'bafydup' } });
+      const storage = new IPFSStorage();
+      const result = await storage.uploadFiles([Buffer.from('hello'), Buffer.from('hello')]);
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.data).toHaveLength(2);
+      expect(mockHttpPost).toHaveBeenCalledTimes(1);
+      expect(result.data[0]).toEqual({ cid: 'bafydup', url: 'https://w3s.link/ipfs/bafydup' });
+      expect(result.data[1]).toEqual(result.data[0]);
+    });
+    it('uploads distinct content separately and preserves input order', async () => {
+      mockHttpPost
+        .mockResolvedValueOnce({ data: { cid: 'bafya' } })
+        .mockResolvedValueOnce({ data: { cid: 'bafyb' } });
+      const storage = new IPFSStorage();
+      const result = await storage.uploadFiles([
+        Buffer.from('a'),
+        Buffer.from('b'),
+        Buffer.from('a'),
+      ]);
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(mockHttpPost).toHaveBeenCalledTimes(2);
+      expect(result.data.map((entry) => entry.cid)).toEqual(['bafya', 'bafyb', 'bafya']);
+    });
+    it('dedupes equivalent Blob and Buffer bodies of the same content', async () => {
+      mockHttpPost.mockResolvedValue({ data: { cid: 'bafymix' } });
+      const storage = new IPFSStorage();
+      const result = await storage.uploadFiles([
+        new Blob(['abc'], { type: 'text/plain' }),
+        Buffer.from('abc'),
+      ]);
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.data).toHaveLength(2);
+      expect(mockHttpPost).toHaveBeenCalledTimes(1);
+      const [, , firstConfig] = mockHttpPost.mock.calls[0];
+      expect(firstConfig.headers).toEqual({ 'Content-Type': 'text/plain' });
+    });
+    it('rejects a batch with an empty entry without uploading anything', async () => {
+      const storage = new IPFSStorage();
+      const result = await storage.uploadFiles([Buffer.from('a'), Buffer.alloc(0)]);
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+      expect(result.error).toMatch(/files\[1\]/);
+      expect(mockHttpPost).not.toHaveBeenCalled();
+    });
+    it('rejects an empty batch', async () => {
+      const storage = new IPFSStorage();
+      const result = await storage.uploadFiles([]);
+      expect(result.ok).toBe(false);
+      expect(mockHttpPost).not.toHaveBeenCalled();
+    });
+  });
   describe('abortSignal support - Issue #449', () => {
     it('throws when upload is aborted via pre-aborted signal', async () => {
       const abortController = new AbortController();

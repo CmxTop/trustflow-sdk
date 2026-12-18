@@ -234,6 +234,50 @@ describe('TransactionPipeline.buildFeeBump', () => {
     // fee-bump operation itself) plus the inner resource fee.
     expect(result.data.fee).toBe(String(Number(inner.fee) * 2 + Number(resourceFee)));
   });
+  it("pays for the wrapper's own inclusion slot on top of the inner fee (#925)", () => {
+    const sourceKeypair = Keypair.random();
+    const inner = buildUnsignedTx(sourceKeypair.publicKey());
+    inner.sign(sourceKeypair);
+    const pipeline = new TransactionPipeline(makeClient());
+    const result = pipeline.buildFeeBump(inner, {
+      feeSource: Keypair.random(),
+      baseFee: String(Number(BASE_FEE)),
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    // One inner operation plus the wrapper's own slot, at the pinned base fee.
+    expect(result.data.fee).toBe(String(Number(BASE_FEE) * 2));
+    expect(Number(result.data.fee)).toBeGreaterThanOrEqual(
+      Number(inner.fee) + Number(BASE_FEE),
+    );
+  });
+  it('covers the inner Soroban fee plus the wrapper slot when pinned at the inclusion rate (#925)', () => {
+    const sourceKeypair = Keypair.random();
+    const resourceFee = '50000';
+    const inner = new TransactionBuilder(new Account(sourceKeypair.publicKey(), '100'), {
+      fee: BASE_FEE,
+      networkPassphrase: Networks.TESTNET,
+    })
+      .addOperation(new Contract(CONTRACT_ID).call('increment'))
+      .setTimeout(30)
+      .setSorobanData(new SorobanDataBuilder().setResourceFee(resourceFee).build())
+      .build();
+    inner.sign(sourceKeypair);
+    const pipeline = new TransactionPipeline(makeClient());
+    const result = pipeline.buildFeeBump(inner, {
+      feeSource: Keypair.random(),
+      baseFee: String(Number(BASE_FEE)),
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    // The envelope pays the inclusion rate for the inner operation and the
+    // wrapper's own slot, plus the inner Soroban resource fee — never less
+    // than the inner total fee plus one network base fee (#925).
+    expect(result.data.fee).toBe(String(Number(BASE_FEE) * 2 + Number(resourceFee)));
+    expect(Number(result.data.fee)).toBeGreaterThanOrEqual(
+      Number(inner.fee) + Number(BASE_FEE),
+    );
+  });
 });
 
 describe('TransactionPipeline.submit', () => {

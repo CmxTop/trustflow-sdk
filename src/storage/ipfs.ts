@@ -94,6 +94,18 @@ function gatewayCidUrl(gateway: string, cid: string): string {
   const baseUrl = cleanGateway.includes('/ipfs') ? cleanGateway : `${cleanGateway}/ipfs`;
   return `${baseUrl}/${cid}`;
 }
+/**
+ * Exact byte-equality check between two already-normalized file bodies, used
+ * to recognise duplicate content inside one `uploadFiles()` batch (#1005).
+ */
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 export interface IPFSConfig {
   /** Upload endpoint. Defaults to a web3.storage-compatible raw-body upload API. */
@@ -269,6 +281,92 @@ export class IPFSStorage {
       logger.error('IPFS upload failed', { error: toApiErrorMessage(err) });
       return { ok: false, error: toApiErrorMessage(err) };
     }
+  }
+  /**
+   * Uploads a batch of files, pinning identical content only once (#1005).
+   *
+   * Every entry's bytes are read up front and compared, so duplicate content
+   * within the same batch — the same file selected twice, or a caller's own
+   * logic producing a duplicate reference — results in exactly one upload
+   * and one pin operation. Identical bytes always resolve to the same CID, so
+   * each logical entry of the returned array carries the same `{ cid, url }`
+   * reference, in the original input order.
+   *
+   * A batch containing an empty or unsupported entry fails without uploading
+   * anything, mirroring `upload()`'s validation.
+   *
+   * @param files - Files to upload; each entry may be a `Buffer`, `Uint8Array`, `ArrayBuffer`, `Blob` or browser `File`
+   * @param options - Upload options applied to each distinct upload; duplicates reuse the first occurrence's filename/content type
+   * @returns `SDKResult` with one `{ cid, url }` entry per input file, in input order
+   *
+   * @example
+   * ```typescript
+   * const batch = await storage.uploadFiles([fileA, fileA]);
+   * // batch.data.length === 2, one pin operation, same cid for both entries
+   * ```
+   */
+  async uploadFiles(
+    files: Array<Buffer | Uint8Array | ArrayBuffer | Blob>,
+    options: IPFSUploadOptions = {},
+  ): Promise<SDKResult<IPFSUploadResult[]>> {
+    if (!Array.isArray(files) || files.length === 0) {
+      return {
+        ok: false,
+        error: 'files must be a non-empty array of Buffer, Uint8Array, ArrayBuffer, Blob or File entries',
+      };
+    }
+    const entries: Array<{ bytes: Uint8Array; filename?: string; contentType: string }> = [];
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      const isBlob = typeof Blob !== 'undefined' && file instanceof Blob;
+      const size = isBlob
+        ? (file as Blob).size
+        : (file as Buffer | Uint8Array | ArrayBuffer | undefined)?.byteLength;
+      if (!file || !size) {
+        return {
+          ok: false,
+          error: `files[${i}] must be a non-empty Buffer, Uint8Array, ArrayBuffer, Blob or File`,
+        };
+      }
+      const bytes = isBlob
+        ? new Uint8Array(await (file as Blob).arrayBuffer())
+        : file instanceof ArrayBuffer
+          ? new Uint8Array(file)
+          : new Uint8Array(
+              (file as Buffer | Uint8Array).buffer,
+              (file as Buffer | Uint8Array).byteOffset,
+              (file as Buffer | Uint8Array).length,
+            );
+      entries.push({
+        bytes,
+        filename: options.filename ?? (isBlob ? (file as File).name : undefined),
+        contentType:
+          options.contentType || (isBlob ? (file as Blob).type : '') || 'application/octet-stream',
+      });
+    }
+    const results: IPFSUploadResult[] = [];
+    const pinned: Array<{ bytes: Uint8Array; result: IPFSUploadResult }> = [];
+    for (const entry of entries) {
+      const existing = pinned.find((candidate) => bytesEqual(candidate.bytes, entry.bytes));
+      if (existing) {
+        // Same bytes pin to the same CID: reuse the already-pinned reference
+        // instead of paying to pin identical content a second time (#1005).
+        results.push({ ...existing.result });
+        continue;
+      }
+      const uploaded = await this.upload(entry.bytes, {
+        filename: entry.filename,
+        contentType: entry.contentType,
+        abortSignal: options.abortSignal,
+        onUploadProgress: options.onUploadProgress,
+      });
+      if (!uploaded.ok) {
+        return { ok: false, error: `uploadFiles: entry failed to upload: ${uploaded.error}` };
+      }
+      pinned.push({ bytes: entry.bytes, result: uploaded.data });
+      results.push({ ...uploaded.data });
+    }
+    return { ok: true, data: results };
   }
 
   /**

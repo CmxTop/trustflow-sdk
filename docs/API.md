@@ -168,7 +168,8 @@ types.
 ## IPFSStorage
 - `new IPFSStorage(config?)` — `config.apiUrl` (default: web3.storage-compatible upload API), `config.apiKey`, `config.gatewayUrl`
 - `.upload(file, options?)` — uploads a `Buffer`, `Uint8Array`, `ArrayBuffer`, `Blob` or browser `File` (a `File`'s `name` and a `Blob`'s `type` are used as the default `filename` / `contentType`); the request goes to `apiUrl` exactly as configured (no slash appended, query string kept); returns `SDKResult<{ cid, url }>`
-- Also available as `client.storage.upload(file)` on `TrustFlowClient` (configure via `new TrustFlowClient({ ipfs: { apiKey } })`)
+- `.uploadFiles(files, options?)` — uploads a batch of `Buffer`, `Uint8Array`, `ArrayBuffer`, `Blob` or browser `File` entries; identical content within the batch is recognized up front and pinned once, and the returned `SDKResult<{ cid, url }[]>` carries one entry per logical input, in input order, with duplicate entries sharing the same CID reference (#1005)
+- Also available as `client.storage.upload(file)` / `client.storage.uploadFiles(files)` on `TrustFlowClient` (configure via `new TrustFlowClient({ ipfs: { apiKey } })`)
 
 ## Contract Bindings
 - `createContractBinding(client, specEntries, contractId?)` from `@trustflow/sdk/contract` — builds a spec-driven `SorobanContractClient` (`methods.*`, `read_*`, `simulate_*`). The same subpath exports `SorobanSpec`, `AbstractContractClient`, `generateTypeScriptBindings`, `invokeContract`, `readContractState` and the `build*Args` helpers; import only what you call and the rest is tree-shaken (#736)
@@ -757,7 +758,10 @@ callers get a typed, actionable `error.code` (e.g. `ASSEMBLY_ERROR`, `SIMULATION
   default 1.1) on top of the RPC-reported `minResourceFee`; retries transient RPC failures
   with exponential backoff
 - `.buildFeeBump(innerTx, { feeSource, baseFee? })` — wraps a transaction in a fee-bump
-  envelope
+  envelope whose fee covers the inner transaction plus the wrapper's own inclusion slot
+  (inner fee + one network base fee), so a bumped submission does not land just under the
+  network minimum under congestion (#925); a `baseFee` below the inner transaction's fee
+  still fails with `FEE_BUMP_ERROR`
 - `.submit(tx, options?)` — broadcasts a signed transaction and polls for confirmation,
   retrying transient submission failures with exponential backoff. Set
   `submit.feeBump.maxFeeBump` with `feeSource` to automatically wrap a signed inner

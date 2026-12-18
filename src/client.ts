@@ -136,7 +136,7 @@ export class TrustFlowClient {
    * per-call timeout option overrides it; see {@link ClientConfig.timeoutMs}.
    */
   readonly timeoutMs?: number;
-  /** IPFS upload helper — `client.storage.upload(file)`. */
+  /** IPFS upload helper — `client.storage.upload(file)` and `client.storage.uploadFiles(files)`. */
   readonly storage: IPFSStorage;
   /** Every account this client can act as. See {@link TrustFlowClient.useAccount}. */
   readonly accounts: AccountManager;
@@ -155,7 +155,7 @@ export class TrustFlowClient {
    * @param config.rpcUrl - Optional custom Soroban RPC URL
    * @param config.apiBaseUrl - Optional TrustFlow API base URL for backend integration
    * @param config.apiKey - Optional API key for authenticated requests
-   * @param config.ipfs - Optional configuration for the built-in `storage.upload()` IPFS helper
+   * @param config.ipfs - Optional configuration for the built-in `storage.upload()` / `storage.uploadFiles()` IPFS helper
    * @param config.retry - Optional retry budget for every network call (see {@link ClientConfig.retry})
    * @param config.timeoutMs - Optional per-request timeout for Horizon and Soroban RPC calls (see {@link ClientConfig.timeoutMs})
    * @param config.accounts - Optional account contexts to register up front
@@ -173,6 +173,9 @@ export class TrustFlowClient {
    *
    * const upload = await client.storage.upload(fileBuffer, { filename: 'contract.pdf' });
    * if (upload.ok) console.log('Uploaded:', upload.data.url);
+   *
+   * const batch = await client.storage.uploadFiles([fileA, fileA]);
+   * if (batch.ok) console.log('Pinned once:', batch.data[0].cid);
    * ```
    */
   constructor(config: ClientConfig) {

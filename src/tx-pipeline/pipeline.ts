@@ -59,6 +59,41 @@ function fail<T>(error: TrustFlowError): PipelineResult<T> {
   return { ok: false, error };
 }
 
+/** Ceiling division on non-negative stroop amounts (#925). */
+function ceilStroops(numerator: bigint, denominator: bigint): bigint {
+  return (numerator + denominator - 1n) / denominator;
+}
+/**
+ * Soroban resource fee carried in a transaction's `ext` data, or `0n` when the
+ * transaction carries no Soroban data (#925).
+ */
+function innerResourceFee(tx: Transaction): bigint {
+  try {
+    const ext = tx.toEnvelope().v1().tx().ext();
+    if (ext.switch() !== 1) return 0n;
+    return BigInt((ext.value() as xdr.SorobanTransactionData).resourceFee().toString());
+  } catch {
+    return 0n;
+  }
+}
+/**
+ * Base fee rate that pays for the fee-bump wrapper's own inclusion slot on top
+ * of the inner transaction (#925).
+ *
+ * Stellar charges a `FeeBumpTransaction` envelope as one additional fee-bearing
+ * operation, so the envelope's total fee has to cover `innerTx.fee + BASE_FEE`
+ * — not just the inner transaction's operation count. The builder derives the
+ * envelope fee as `rate x (inner operations + 1) + inner resource fee`, so the
+ * wrapper-inclusive rate is the ceiling of
+ * `(innerFee + BASE_FEE - resourceFee) / (operations + 1)`, floored at `BASE_FEE`.
+ */
+function wrapperInclusiveBaseFee(tx: Transaction): bigint {
+  const slots = BigInt(tx.operations.length + 1);
+  const resourceFee = innerResourceFee(tx);
+  const required = BigInt(tx.fee) + BigInt(BASE_FEE) - resourceFee;
+  const rate = ceilStroops(required > 0n ? required : 0n, slots);
+  return rate > BigInt(BASE_FEE) ? rate : BigInt(BASE_FEE);
+}
 const FEE_RELATED_PATTERN = /TRY_AGAIN_LATER|insufficient.?fee|tx_insufficient_fee/i;
 const BAD_SEQ_PATTERN = /tx_bad_seq/i;
 
@@ -541,13 +576,26 @@ export class TransactionPipeline {
    * inclusion fee is set at assembly time. The inner transaction's total fee
    * is always at least that rate, so the default is always valid.
    *
+   * The estimate also includes the fee-bump wrapper's own overhead (#925):
+   * the envelope is charged for its own inclusion slot in addition to the
+   * inner transaction's operations, so the built envelope always covers
+   * `innerTx.fee + BASE_FEE` rather than only the inner operation count.
+   * A pinned `baseFee` below that wrapper-inclusive floor is raised to it; a
+   * base fee below the inner transaction's own fee is still passed through so
+   * the builder rejects it with the typed `FEE_BUMP_ERROR`.
+   *
    * @param innerTx - The inner transaction to wrap
    * @param options - Fee source and base fee for the fee-bump envelope
    */
   buildFeeBump(innerTx: Transaction, options: FeeBumpOptions): PipelineResult<FeeBumpTransaction> {
     this.pipelineLogger.debug('Building fee-bump transaction', { feeSource: options.feeSource });
     try {
-      const baseFee = options.baseFee ?? innerTx.fee;
+      const requested = BigInt(options.baseFee ?? innerTx.fee);
+      const wrapperFloor = wrapperInclusiveBaseFee(innerTx);
+      const baseFee =
+        requested >= wrapperFloor || requested < BigInt(innerTx.fee)
+          ? requested.toString()
+          : wrapperFloor.toString();
       const feeBump = TransactionBuilder.buildFeeBumpTransaction(
         options.feeSource,
         baseFee,
@@ -1080,9 +1128,13 @@ export class TransactionPipeline {
       const operations = prepared.data.toEnvelope().v1().tx().operations();
       const resourceFee = sorobanData ? BigInt(sorobanData.resourceFee().toString()) : 0n;
       const inclusiveBaseFee = BigInt(prepared.data.fee) - resourceFee;
+      // #925 — rebuild the per-operation fee with ceiling division and carry
+      // the fee-bump wrapper's own inclusion slot (one BASE_FEE) on top, so
+      // the bumped envelope never sits below the fee the network just
+      // rejected plus the wrapper's overhead.
       const perOperationFee =
         operations.length > 0 && inclusiveBaseFee > 0n
-          ? inclusiveBaseFee / BigInt(operations.length)
+          ? ceilStroops(inclusiveBaseFee + BigInt(BASE_FEE), BigInt(operations.length))
           : BigInt(BASE_FEE);
 
       const freshTx = new TransactionBuilder(reloaded.data, {
