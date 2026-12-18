@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Cross-tab wallet session logout (#995)
+
+- Issue #995: `useWalletSession()` now listens for changes to its scoped local-storage token and immediately updates its session state and refresh timer when another tab signs out or changes the session.
 ### Storage availability, QuotaExceededError handling, IndexedDB schema versioning & encryption spike (#787, #788, #789, #791)
 
 - Issue #789: Added optional `isAvailable?(): boolean` to `SessionStorageAdapter` (`StorageAdapter`), exported `LocalStorageAdapter`, `InMemoryStorageAdapter`, and `isStorageAvailable()`, and resolved `localStorage`/`sessionStorage` lazily inside `try/catch` so SSR, Node 22+, and restricted iframes never throw at import or call time.

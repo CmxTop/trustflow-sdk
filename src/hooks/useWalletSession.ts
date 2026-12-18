@@ -62,8 +62,30 @@ export function useWalletSession(options: UseWalletSessionOptions) {
       },
     });
     managerRef.current = manager;
+
+    const onStorage = (event: StorageEvent) => {
+      const tokenKey = scope ? `trustflow_token:${scope}` : 'trustflow_token';
+      if (event.key !== null && event.key !== tokenKey) return;
+
+      ++operationRef.current;
+      const updated = loadSession(scope);
+      const active = updated && !isSessionExpired(updated) ? updated : null;
+      setSession(active);
+      setStatus(updated ? (active ? 'authenticated' : 'expired') : 'signedOut');
+      setError(null);
+      setNow(Date.now());
+      if (active) manager.start();
+      else manager.stop();
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('storage', onStorage);
+    }
+
     if (stored && !isSessionExpired(stored)) manager.start();
     return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('storage', onStorage);
+      }
       manager.stop();
       if (managerRef.current === manager) managerRef.current = null;
     };
