@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Cross-tab wallet session logout (#995)
+
+- Issue #995: `useWalletSession()` now listens for changes to its scoped local-storage token and immediately updates its session state and refresh timer when another tab signs out or changes the session.
+
 ### E2E polling resilience, type-safe client mocks, BigInt deep equality, and `.once()` / `.off()` listener removal (#794, #796, #801, #807)
 
 - Issue #794: Replaced the brittle 15s fixed retry loop in `tests/e2e/support/network.ts` with configurable timeout-based `eventually()` polling (default 60s with capped exponential backoff), added `getE2ETimeouts()` / `E2E_TIMEOUTS` / `parsePositiveIntEnv()` and `withE2ERetry()`, raised the default `jest.e2e.config.js` timeout to `180_000ms` (overridable via `E2E_TEST_TIMEOUT_MS`), and wired `jest.retryTimes` and configurable confirmation polling into `tests/e2e/trustflow.e2e.test.ts`.
