@@ -1,4 +1,10 @@
-export { createHttpAgent, createHttpsAgent, configureAxiosConnectionPool } from './agents';
+export {
+  createHttpAgent,
+  createHttpsAgent,
+  configureAxiosConnectionPool,
+  applySharedAgents,
+  destroySharedAgents,
+} from './agents';
 export type {
   PoolConfig,
   PoolStats,
