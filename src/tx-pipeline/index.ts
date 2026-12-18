@@ -13,5 +13,6 @@ export type {
   RetryPolicy,
   RunPipelineParams,
   SubmitOptions,
+  SubmitWhenReadyOptions,
   SubmittableTransaction,
 } from './types';

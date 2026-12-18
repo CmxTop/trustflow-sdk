@@ -14,6 +14,82 @@ import type { ApiRetryConfig } from '../utils/http';
  * through {@link simulateTransaction} so they all validate results identically
  * and surface the same typed outcome.
  */
+/**
+ * Extracts human-readable text from Soroban diagnostic events on a failed
+ * simulation response (#920). Contract panics/assertions put the useful
+ * message in `diagnosticEvents` (or `events` on older payloads); the
+ * top-level `error` field only carries a generic status.
+ */
+function extractDiagnosticEventText(response: unknown): string {
+  const record = response as Record<string, unknown> | undefined;
+  if (!record) return '';
+  const raw =
+    (record.diagnosticEvents as unknown[] | undefined) ??
+    (record.events as unknown[] | undefined) ??
+    [];
+  if (!Array.isArray(raw) || raw.length === 0) return '';
+
+  const lines: string[] = [];
+  for (const entry of raw) {
+    const text = describeDiagnosticEvent(entry);
+    if (text) lines.push(text);
+  }
+  return lines.join('\n');
+}
+
+/** Best-effort decode of one diagnostic event entry (XDR string or object). */
+function describeDiagnosticEvent(entry: unknown): string {
+  if (entry == null) return '';
+  if (typeof entry === 'string') {
+    return decodeDiagnosticXdrText(entry) || entry;
+  }
+  const record = entry as Record<string, unknown>;
+  const message =
+    (record.message as string | undefined) ??
+    (record.messageText as string | undefined) ??
+    (typeof record.data === 'string' ? record.data : undefined);
+  if (message) return message;
+  const event = record.event as Record<string, unknown> | undefined;
+  const body = event?.body as Record<string, unknown> | undefined;
+  const v0 = body?.v0 as Record<string, unknown> | undefined;
+  const data = v0?.data;
+  if (data && typeof data === 'object') {
+    const scVal = data as Record<string, unknown>;
+    const sym = (scVal.sym as string | undefined) ?? (scVal.str as string | undefined);
+    if (sym) return sym;
+    const vec = scVal.vec as unknown[] | undefined;
+    if (Array.isArray(vec)) {
+      const parts = vec
+        .map((v) => {
+          if (typeof v === 'string') return v;
+          const r = v as Record<string, unknown>;
+          return (r?.sym as string) ?? (r?.str as string) ?? '';
+        })
+        .filter(Boolean);
+      if (parts.length > 0) return parts.join(' ');
+    }
+  }
+  try {
+    return JSON.stringify(entry);
+  } catch {
+    return String(entry);
+  }
+}
+
+/** Pulls readable ASCII tokens out of a base64 diagnostic-event XDR blob. */
+function decodeDiagnosticXdrText(base64: string): string {
+  try {
+    const buf = typeof Buffer !== 'undefined' ? Buffer.from(base64, 'base64') : null;
+    if (!buf) return '';
+    const ascii = buf.toString('latin1');
+    const tokens = ascii.match(/[\x20-\x7e]{4,}/g) ?? [];
+    return tokens
+      .filter((t) => /[a-zA-Z]/.test(t) && !/^[A-Za-z0-9+/=]{20,}$/.test(t))
+      .join(' ');
+  } catch {
+    return '';
+  }
+}
 export interface SimulationOutcome {
   success: boolean;
   cost: { cpuInsns: string; memBytes: string };

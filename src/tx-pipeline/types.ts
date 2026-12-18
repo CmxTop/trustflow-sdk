@@ -51,6 +51,12 @@ export interface PrepareOptions extends RetryPolicy {
    * Defaults to 1.1 (10% headroom).
    */
   resourceFeeMultiplier?: number;
+  /**
+   * Fee-bump sponsorship that will wrap the transaction at submit time.
+   * When set, the simulate-before-sign step runs against the full fee-bump
+   * structure so resource estimates match what is actually submitted (#927).
+   */
+  feeBump?: FeeBumpOptions;
 }
 
 /** Fee estimation range in stroops. */
@@ -230,3 +236,16 @@ export interface RunPipelineParams extends AssembleParams {
 
 /** Union of transaction types the pipeline can submit. */
 export type SubmittableTransaction = Transaction | FeeBumpTransaction;
+
+/**
+ * Options for {@link TransactionPipeline.submitWhenReady} — polls a readiness
+ * condition with exponential backoff before submitting (#928).
+ */
+export interface SubmitWhenReadyOptions extends SubmitOptions {
+  /** Base poll delay in ms. Defaults to 500. */
+  basePollIntervalMs?: number;
+  /** Upper bound on any single backoff delay, in ms. Defaults to 30_000. */
+  maxPollIntervalMs?: number;
+  /** Maximum readiness polls before giving up. Defaults to 30. */
+  maxReadyPolls?: number;
+}
