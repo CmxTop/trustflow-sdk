@@ -320,7 +320,12 @@ export class TrustFlowEscrowClient {
    * @param amountStroops - Amount to lock, in stroops (7 decimal places)
    * @param tokenAddress - Contract address of the asset to transfer (e.g. the
    *   USDC Soroban token contract); omit to use the escrow's native asset
-   * @returns `{ ok: true, data: { txHash } }` on success, `{ ok: false, error }` on failure.
+   * @param options.dryRun - When `true`, runs validation and amount-normalization
+   *   then returns the exact final amount in stroops without building or
+   *   submitting a real transaction.
+   * @returns Without `dryRun`: `{ ok: true, data: { txHash } }` on success.
+   *   With `dryRun: true`: `{ ok: true, data: { finalAmountStroops } }`.
+   *   `{ ok: false, error }` on any failure.
    *   When `tokenAddress` is given and the simulation reports the contract could
    *   not be found or loaded (see {@link isContractNotFoundError}), the error
    *   names the token contract and the configured network and says the ID may
@@ -328,8 +333,13 @@ export class TrustFlowEscrowClient {
    *
    * @example
    * ```typescript
+   * // Normal submission
    * const result = await client.fund('esc-123', wallet.publicKey, 50_000_000n, USDC_CONTRACT_ID);
    * if (result.ok) console.log('Funded! tx:', result.data.txHash);
+   *
+   * // Dry-run preview — no transaction built or submitted
+   * const preview = await client.fund('esc-123', wallet.publicKey, 50_000_000n, USDC_CONTRACT_ID, { dryRun: true });
+   * if (preview.ok) console.log('Final amount (stroops):', preview.data.finalAmountStroops);
    * ```
    */
   async fund(
@@ -337,7 +347,8 @@ export class TrustFlowEscrowClient {
     funderAddress: string,
     amountStroops: bigint,
     tokenAddress?: string,
-  ): Promise<SDKResult<{ txHash: string }>> {
+    options?: { dryRun?: boolean },
+  ): Promise<SDKResult<{ txHash: string } | { finalAmountStroops: bigint }>> {
     const validation = FundEscrowSchema.safeParse({
       escrowId,
       funder: funderAddress,
@@ -359,6 +370,15 @@ export class TrustFlowEscrowClient {
       args = buildFundArgs(escrowId, funderAddress, amountStroops, tokenAddress);
     } catch (e) {
       return { ok: false, error: `Failed to encode fund arguments: ${String(e)}` };
+    }
+
+    if (options?.dryRun) {
+      // Simulate only — no transaction is built or signed.
+      const simulation = await invokeContract(this.getTrustFlowClient(), 'fund_escrow', args, funderAddress);
+      if (!simulation.success) {
+        return { ok: false, error: simulation.error ?? 'Dry-run simulation failed' };
+      }
+      return { ok: true, data: { finalAmountStroops: amountStroops } };
     }
 
     const submission = await this.submitContractCall(

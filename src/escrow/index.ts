@@ -21,6 +21,12 @@ export { MultiSigEscrowClient } from './multisig';
 export { createEscrow } from './create';
 export { releaseEscrow } from './release';
 export {
+  releaseMilestones,
+  type ReleaseMilestonesParams,
+  type ReleaseMilestonesResult,
+  type MilestoneReleaseError,
+} from './release-milestones';
+export {
   cancelEscrow,
   getEscrow,
   filterUnreleasedMilestones,

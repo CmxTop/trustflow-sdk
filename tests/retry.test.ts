@@ -49,15 +49,17 @@ describe('retry shouldRetry and jitter', () => {
   async function collectJitteredDelays(options: {
     jitter: boolean | number;
     count: number;
+    baseDelay?: number;
   }): Promise<number[]> {
     const delays: number[] = [];
+    const base = options.baseDelay ?? 100;
     jest.useFakeTimers();
     try {
       for (let i = 0; i < options.count; i++) {
         const fn = jest.fn().mockRejectedValue(new Error('x'));
         const settled = retry(fn, {
           attempts: 2,
-          delayMs: () => 100,
+          delayMs: () => base,
           jitter: options.jitter,
           onRetry: (_a, _e, info) => {
             if (info.willRetry) delays.push(info.delayMs);
@@ -163,6 +165,13 @@ describe('retry shouldRetry and jitter', () => {
       const delays = await collectJitteredDelays({ jitter, count: 50 });
       expect(Math.max(...delays)).toBeLessThanOrEqual(100);
     }
+  });
+
+  it('never produces a negative delay even with a very small base delay (issue #962)', async () => {
+    // A small baseDelay (e.g. 1 ms) with full jitter factor could previously
+    // yield a negative value before the Math.max(0, ...) clamp was added.
+    const delays = await collectJitteredDelays({ jitter: true, count: 500, baseDelay: 1 });
+    expect(Math.min(...delays)).toBeGreaterThanOrEqual(0);
   });
 
   it('reports willRetry false to onRetry for a non-retryable failure', async () => {

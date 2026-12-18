@@ -1,6 +1,37 @@
 import { TrustFlowError } from '../errors';
 
 /**
+ * Splits `array` into sub-arrays of at most `size` elements each.
+ *
+ * The final sub-array may be smaller than `size` when the array length is not
+ * an exact multiple. An empty input array returns an empty result array (no
+ * empty sub-array is produced).
+ *
+ * @param array - The source array to partition
+ * @param size  - Maximum number of elements per chunk; must be a positive integer
+ * @returns An array of chunks in input order
+ * @throws {TrustFlowError} `VALIDATION_ERROR` when `size` is not a positive integer
+ *
+ * @example
+ * ```typescript
+ * chunk([1, 2, 3, 4, 5], 2); // [[1, 2], [3, 4], [5]]
+ * chunk([], 10);              // []
+ * chunk([1, 2, 3], 10);       // [[1, 2, 3]]
+ * ```
+ */
+export function chunk<T>(array: T[], size: number): T[][] {
+  if (!Number.isInteger(size) || size <= 0) {
+    throw TrustFlowError.validation('size', 'chunk size must be a positive integer');
+  }
+  if (array.length === 0) return [];
+  const result: T[][] = [];
+  for (let i = 0; i < array.length; i += size) {
+    result.push(array.slice(i, i + size));
+  }
+  return result;
+}
+
+/**
  * Batch helpers for scripts that submit many rows, such as bulk payouts from a
  * CSV file (#777).
  *
