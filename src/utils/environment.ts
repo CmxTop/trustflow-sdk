@@ -173,11 +173,25 @@ export function detectFeatures(): EnvironmentReport {
     {
       name: 'localstorage',
       label: 'localStorage',
-      supported: typeof globalRef().localStorage !== 'undefined',
-      reason:
-        typeof globalRef().localStorage === 'undefined'
-          ? 'no localStorage; session persistence falls back to process memory'
-          : undefined,
+      supported: (() => {
+        try {
+          return (
+            typeof globalRef().localStorage !== 'undefined' && globalRef().localStorage !== null
+          );
+        } catch {
+          return false;
+        }
+      })(),
+      reason: (() => {
+        try {
+          return typeof globalRef().localStorage === 'undefined' ||
+            globalRef().localStorage === null
+            ? 'no localStorage; session persistence falls back to process memory'
+            : undefined;
+        } catch {
+          return 'localStorage access threw SecurityError; session persistence falls back to process memory';
+        }
+      })(),
     },
     {
       name: 'subtle-crypto',

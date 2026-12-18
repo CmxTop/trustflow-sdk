@@ -1,3 +1,6 @@
+import { TrustFlowError } from '../errors';
+import { logger } from '../utils/logger';
+
 const TOKEN_KEY = 'trustflow_token';
 const ADDRESS_KEY = 'trustflow_address';
 const EXPIRES_AT_KEY = 'trustflow_expires_at';
@@ -19,31 +22,145 @@ export interface SessionStorageAdapter {
   get(key: string): string | null;
   set(key: string, value: string): void;
   remove(key: string): void;
+  /**
+   * Optional capability check so adapters can report whether their backing store
+   * is usable in the current runtime (e.g. SSR, restricted iframes, private mode).
+   */
+  isAvailable?(): boolean;
 }
 
-/** Browser adapter — unchanged behavior from before this session redesign. */
-class LocalStorageAdapter implements SessionStorageAdapter {
-  get(key: string): string | null {
-    return localStorage.getItem(key);
-  }
-  set(key: string, value: string): void {
-    localStorage.setItem(key, value);
-  }
-  remove(key: string): void {
-    localStorage.removeItem(key);
+/** Public alias for {@link SessionStorageAdapter}. */
+export type StorageAdapter = SessionStorageAdapter;
+
+const STORAGE_PROBE_KEY = '__trustflow_storage_probe__';
+
+/**
+ * Lazily resolves a Web Storage global inside a try/catch so importing or
+ * calling into session helpers never throws in SSR, Node 22+ (where the
+ * `localStorage` getter throws without `--localstorage-file`), or sandboxed
+ * iframes that deny storage access with `SecurityError`.
+ */
+function resolveBrowserStorage(kind: 'localStorage' | 'sessionStorage'): Storage | undefined {
+  try {
+    const store = (globalThis as unknown as Record<string, unknown>)[kind];
+    if (
+      store &&
+      typeof (store as Storage).getItem === 'function' &&
+      typeof (store as Storage).setItem === 'function' &&
+      typeof (store as Storage).removeItem === 'function'
+    ) {
+      return store as Storage;
+    }
+    return undefined;
+  } catch {
+    return undefined;
   }
 }
 
 /**
- * Process-lifetime fallback for Node/CLI/backend usage.
+ * Strategy for handling browser `QuotaExceededError` in {@link LocalStorageAdapter}.
+ * - `'throw'` (default): throws {@link TrustFlowError} (`STORAGE_QUOTA_EXCEEDED`) with the original error as `cause`.
+ * - `'memory-fallback'`: logs a warning via `logger.warn` and stores values in a process-lifetime in-memory map.
+ */
+export type QuotaExceededStrategy = 'throw' | 'memory-fallback';
+
+/** Configuration options for {@link LocalStorageAdapter}. */
+export interface LocalStorageAdapterOptions {
+  /** How `set()` handles `QuotaExceededError` (default: `'throw'`). */
+  onQuotaExceeded?: QuotaExceededStrategy;
+}
+
+/**
+ * Returns `true` when `error` represents a browser Web Storage quota exhaustion
+ * (`QuotaExceededError` / `code === 22`, or Firefox `NS_ERROR_DOM_QUOTA_REACHED` / `code === 1014`).
+ */
+export function isQuotaExceededError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as { name?: unknown; code?: unknown };
+  return (
+    candidate.name === 'QuotaExceededError' ||
+    candidate.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    candidate.code === 22 ||
+    candidate.code === 1014
+  );
+}
+
+/** Browser `localStorage` adapter with lazy global lookup, availability probing, and quota handling. */
+export class LocalStorageAdapter implements SessionStorageAdapter {
+  private readonly onQuotaExceeded: QuotaExceededStrategy;
+  private memoryFallback: InMemoryStorageAdapter | undefined;
+
+  constructor(options: LocalStorageAdapterOptions = {}) {
+    this.onQuotaExceeded = options.onQuotaExceeded ?? 'throw';
+  }
+
+  isAvailable(): boolean {
+    const store = resolveBrowserStorage('localStorage');
+    if (!store) return false;
+    try {
+      store.setItem(STORAGE_PROBE_KEY, '1');
+      const ok = store.getItem(STORAGE_PROBE_KEY) === '1';
+      store.removeItem(STORAGE_PROBE_KEY);
+      return ok;
+    } catch (error) {
+      // Storage exists but is full: report available so writes surface
+      // STORAGE_QUOTA_EXCEEDED (or trigger memory-fallback) instead of silently
+      // bypassing LocalStorageAdapter.
+      return isQuotaExceededError(error);
+    }
+  }
+
+  get(key: string): string | null {
+    const fallbackValue = this.memoryFallback?.get(key);
+    if (fallbackValue !== undefined && fallbackValue !== null) {
+      return fallbackValue;
+    }
+    const store = resolveBrowserStorage('localStorage');
+    return store ? store.getItem(key) : null;
+  }
+
+  set(key: string, value: string): void {
+    const store = resolveBrowserStorage('localStorage');
+    if (!store) return;
+    try {
+      store.setItem(key, value);
+      this.memoryFallback?.remove(key);
+    } catch (error) {
+      if (isQuotaExceededError(error)) {
+        if (this.onQuotaExceeded === 'memory-fallback') {
+          logger.warn('localStorage quota exceeded; falling back to in-memory session storage', {
+            key,
+          });
+          (this.memoryFallback ??= new InMemoryStorageAdapter()).set(key, value);
+          return;
+        }
+        throw TrustFlowError.storageQuotaExceeded(key, error);
+      }
+      throw error;
+    }
+  }
+
+  remove(key: string): void {
+    this.memoryFallback?.remove(key);
+    const store = resolveBrowserStorage('localStorage');
+    if (!store) return;
+    store.removeItem(key);
+  }
+}
+
+/**
+ * Process-lifetime fallback for Node/CLI/backend/SSR usage.
  *
  * This does NOT survive process restarts. Integrators that need durability
  * (long-running servers, CLIs invoked repeatedly) should call
  * `configureSessionStorage()` with their own adapter (file-backed, Redis,
  * keytar, etc.) — that dependency choice belongs to the integrator, not the SDK.
  */
-class InMemoryStorageAdapter implements SessionStorageAdapter {
+export class InMemoryStorageAdapter implements SessionStorageAdapter {
   private readonly store = new Map<string, string>();
+  isAvailable(): boolean {
+    return true;
+  }
   get(key: string): string | null {
     return this.store.get(key) ?? null;
   }
@@ -55,18 +172,41 @@ class InMemoryStorageAdapter implements SessionStorageAdapter {
   }
 }
 
+/**
+ * Checks whether `adapter` (or the default browser `LocalStorageAdapter` when
+ * omitted) is usable in the current runtime without throwing.
+ */
+export function isStorageAvailable(adapter?: SessionStorageAdapter): boolean {
+  if (adapter) {
+    if (typeof adapter.isAvailable === 'function') {
+      try {
+        return Boolean(adapter.isAvailable());
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+  return new LocalStorageAdapter().isAvailable();
+}
+
 // Falls back to the in-memory adapter for the lifetime of the process the first
 // time it's needed; resolved lazily (not at module load) so environment detection
 // reflects the actual environment at call time, not at import time.
 let inMemoryFallback: SessionStorageAdapter | undefined;
 let override: SessionStorageAdapter | undefined;
+let defaultBrowserAdapter: LocalStorageAdapter | undefined;
 
 function getStorage(): SessionStorageAdapter {
   if (override) {
-    return override;
+    if (typeof override.isAvailable !== 'function' || isStorageAvailable(override)) {
+      return override;
+    }
+    return (inMemoryFallback ??= new InMemoryStorageAdapter());
   }
-  if (typeof localStorage !== 'undefined') {
-    return new LocalStorageAdapter();
+  const browser = (defaultBrowserAdapter ??= new LocalStorageAdapter());
+  if (browser.isAvailable()) {
+    return browser;
   }
   return (inMemoryFallback ??= new InMemoryStorageAdapter());
 }
@@ -84,6 +224,7 @@ export function configureSessionStorage(adapter: SessionStorageAdapter): void {
 export function resetSessionStorage(): void {
   override = undefined;
   inMemoryFallback = undefined;
+  defaultBrowserAdapter = undefined;
 }
 
 export interface Session {
@@ -125,12 +266,39 @@ export function saveSession(
   scope?: string,
 ): void {
   const storage = getStorage();
-  storage.set(scopedKey(TOKEN_KEY, scope), token);
-  storage.set(scopedKey(ADDRESS_KEY, scope), address);
-  storage.set(
-    scopedKey(EXPIRES_AT_KEY, scope),
-    String(expiresAt ?? Date.now() + DEFAULT_SESSION_TTL_MS),
-  );
+  const tokenKey = scopedKey(TOKEN_KEY, scope);
+  const addressKey = scopedKey(ADDRESS_KEY, scope);
+  const expiresAtKey = scopedKey(EXPIRES_AT_KEY, scope);
+
+  const prevToken = storage.get(tokenKey);
+  const prevAddress = storage.get(addressKey);
+  const prevExpiresAt = storage.get(expiresAtKey);
+
+  try {
+    storage.set(tokenKey, token);
+    storage.set(addressKey, address);
+    storage.set(expiresAtKey, String(expiresAt ?? Date.now() + DEFAULT_SESSION_TTL_MS));
+  } catch (error) {
+    // Best-effort rollback so a partial write (e.g. quota exceeded on the 2nd
+    // or 3rd key) never leaves a torn session behind.
+    const rollback: Array<[string, string | null]> = [
+      [tokenKey, prevToken],
+      [addressKey, prevAddress],
+      [expiresAtKey, prevExpiresAt],
+    ];
+    for (const [key, prev] of rollback) {
+      try {
+        if (prev === null) {
+          storage.remove(key);
+        } else {
+          storage.set(key, prev);
+        }
+      } catch {
+        // Ignore rollback failure so the original error surfaces.
+      }
+    }
+    throw error;
+  }
 }
 
 /** Reads the session for `scope`, or the unscoped single-account session. */
@@ -190,20 +358,24 @@ export function clearAllSessions(): void {
   storage.remove(EXPIRES_AT_KEY);
 
   const browserStores: Array<Storage | undefined> = [
-    typeof localStorage !== 'undefined' ? localStorage : undefined,
-    typeof sessionStorage !== 'undefined' ? sessionStorage : undefined,
+    resolveBrowserStorage('localStorage'),
+    resolveBrowserStorage('sessionStorage'),
   ];
   for (const store of browserStores) {
     if (store === undefined) continue;
-    const staleKeys: string[] = [];
-    for (let i = 0; i < store.length; i++) {
-      const key = store.key(i);
-      if (key !== null && key.startsWith('trustflow_')) {
-        staleKeys.push(key);
+    try {
+      const staleKeys: string[] = [];
+      for (let i = 0; i < store.length; i++) {
+        const key = store.key(i);
+        if (key !== null && key.startsWith('trustflow_')) {
+          staleKeys.push(key);
+        }
       }
-    }
-    for (const key of staleKeys) {
-      store.removeItem(key);
+      for (const key of staleKeys) {
+        store.removeItem(key);
+      }
+    } catch {
+      // Restricted browser contexts can deny storage enumeration.
     }
   }
 }
