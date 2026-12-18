@@ -67,11 +67,13 @@ export interface ClientConfig {
   /** Retry budget for network and RPC calls. */
   retry?: ApiRetryConfig;
   /**
-   * Default per-request timeout in milliseconds for Horizon and Soroban RPC
-   * calls. Every per-call option (`ReadContractStateOptions.timeoutMs`,
+   * Default per-request timeout in milliseconds applied consistently across all
+   * underlying network calls: Horizon, Soroban RPC, backend API (profile,
+   * escrow, dispute, IPFS, version negotiation), and auth requests.
+   * Every per-call option (`ReadContractStateOptions.timeoutMs`,
    * `InvokeContractOptions.timeoutMs`, `TransactionPipeline`'s
-   * `RetryPolicy.timeoutMs` / `SubmitOptions.pollTimeoutMs`) overrides it.
-   * Defaults to 10s.
+   * `RetryPolicy.timeoutMs` / `SubmitOptions.pollTimeoutMs`) overrides it for
+   * that specific call. Defaults to 10s.
    */
   timeoutMs?: number;
   /** Initial accounts to configure on the client. */
