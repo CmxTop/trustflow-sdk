@@ -62,14 +62,14 @@ function assertValidDelay(d: DelayStrategy): void {
   }
 }
 
-/** Keeps jitter inside `[base * (1 - factor), base]`, never exceeding `base`. */
+/** Keeps jitter inside `[base * (1 - factor), base]`, never exceeding `base` and never negative. */
 function applyJitter(delay: number, jitter: boolean | number): number {
   if (delay <= 0) return 0;
   const factor = jitter === true ? 0.5 : jitter;
   if (typeof factor !== 'number' || !Number.isFinite(factor) || factor <= 0) return delay;
   const bounded = Math.min(factor, 1);
   const floor = delay * (1 - bounded);
-  return Math.round(floor + Math.random() * (delay - floor));
+  return Math.max(0, Math.round(floor + Math.random() * (delay - floor)));
 }
 
 /**
