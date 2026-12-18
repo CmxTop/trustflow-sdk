@@ -15,3 +15,10 @@ export {
   CID_V0_REGEX,
   CID_V1_REGEX,
 } from './cid';
+export {
+  IndexedDBCacheAdapter,
+  type IndexedDBCacheAdapterOptions,
+  type VersionedCacheEnvelope,
+  type CacheSchemaMigrator,
+  type CacheValueValidator,
+} from './indexeddb-cache';

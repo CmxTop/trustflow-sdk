@@ -39,7 +39,10 @@ export abstract class AbstractContractClient {
   ) {
     this.client = client;
     this.contractId = contractId ?? client.contractId;
-    this.spec = new SorobanSpec(specEntries, this.contractId);
+    // Pass the network so the spec content-hash cache is keyed by
+    // {network}:{contractId}, preventing a mainnet-cached spec from being
+    // served when the client switches to testnet with the same contract ID (#1000).
+    this.spec = new SorobanSpec(specEntries, this.contractId, client.network);
   }
 
   /** Returns the parsed method signature, including `parameters: []` for zero-argument methods. */
@@ -132,4 +135,51 @@ export abstract class AbstractContractClient {
     methodName: string,
     args?: Record<string, unknown> | unknown[],
   ): Promise<SimulationResult>;
+
+  /**
+   * Invokes multiple contract methods in sequence, **preserving the caller's
+   * specified order**.
+   *
+   * Each invocation is executed one at a time in the order it appears in the
+   * input array. The order is never changed based on estimated resource cost or
+   * any other heuristic — when operation B depends on a side-effect of operation
+   * A, reordering would silently break the second call (#999).
+   *
+   * @param invocations - Ordered list of `{ methodName, args, caller, signAndSubmit }`
+   *   objects. Each entry is forwarded verbatim to {@link invoke}.
+   * @returns An array of {@link ContractCallResult} values in the same order as
+   *   the input. If one invocation fails, subsequent ones are still attempted and
+   *   their results are included; callers should inspect each result individually.
+   *
+   * @example
+   * ```typescript
+   * const [fundResult, releaseResult] = await client.contract.invokeMultiple([
+   *   { methodName: 'fund_escrow',    args: { escrowId, amount }, caller },
+   *   { methodName: 'release_escrow', args: { escrowId },         caller },
+   * ]);
+   * ```
+   */
+  async invokeMultiple(
+    invocations: Array<{
+      methodName: string;
+      args: Record<string, unknown> | unknown[];
+      caller: string;
+      signAndSubmit?: SignAndSubmitFn;
+    }>,
+  ): Promise<Array<ContractCallResult>> {
+    const results: ContractCallResult[] = [];
+    // Execute strictly in the caller-provided order. Do NOT sort by estimated
+    // resource cost or any other metric — operations may have order-dependent
+    // preconditions (e.g. fund before release) that sorting would silently break.
+    for (const invocation of invocations) {
+      const result = await this.invoke(
+        invocation.methodName,
+        invocation.args,
+        invocation.caller,
+        invocation.signAndSubmit,
+      );
+      results.push(result);
+    }
+    return results;
+  }
 }

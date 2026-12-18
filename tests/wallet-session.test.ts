@@ -75,4 +75,26 @@ describe('useWalletSession', () => {
     expect(loadSession()).toBeNull();
     clearSession();
   });
+
+  it('updates auth state when the scoped session changes in another tab', () => {
+    saveSession('opaque', 'GTEST', Date.now() + 600_000, 'account-1');
+    const { result } = renderHook(() =>
+      useWalletSession({ apiUrl: 'https://api.example', adapter, scope: 'account-1' }),
+    );
+
+    act(() => {
+      clearSession('account-1');
+      window.dispatchEvent(
+        new StorageEvent('storage', {
+          key: 'trustflow_token:account-1',
+          oldValue: 'opaque',
+          newValue: null,
+          storageArea: localStorage,
+        }),
+      );
+    });
+
+    expect(result.current.session).toBeNull();
+    expect(result.current.status).toBe('signedOut');
+  });
 });

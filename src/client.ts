@@ -434,7 +434,13 @@ export class TrustFlowClient {
    * retried with capped exponential backoff and jitter; anything else fails
    * immediately.
    *
+   * **Contract Verification**: This method now verifies that the configured
+   * `contractId` resolves to an actual deployed contract on the target network.
+   * If the contract doesn't exist, the method will reject with a clear error
+   * rather than allowing operations to fail later with confusing messages.
+   *
    * @throws {TrustFlowError} `CONNECTION_ERROR` if connection to the network fails
+   * @throws {TrustFlowError} `NOT_FOUND` if the configured contract doesn't exist on the network
    *
    * @example
    * ```typescript
@@ -464,6 +470,59 @@ export class TrustFlowClient {
       if (health.status !== 'healthy') {
         throw new Error(`Soroban RPC is not healthy: ${health.status}`);
       }
+
+      // Verify that the configured contract exists on the network
+      try {
+        const contract = new rpc.Contract(this.contractId);
+        const tx = new rpc.TransactionBuilder(
+          new rpc.Account(
+            // Use a dummy source account for simulation only
+            'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
+            '0',
+          ),
+          {
+            fee: '100',
+            networkPassphrase: this.networkPassphrase,
+          },
+        )
+          .addOperation(contract.call('__health_check__'))
+          .setTimeout(30)
+          .build();
+
+        const simulation = await withTransientRetry(
+          () => this.getSorobanServer().simulateTransaction(tx),
+          { timeoutMs: this.timeoutMs },
+          this.retryConfig,
+          'soroban.contract.verify',
+        );
+
+        // Check if the error indicates the contract doesn't exist
+        if (rpc.Api.isSimulationError(simulation)) {
+          const errorLower = simulation.error.toLowerCase();
+          if (
+            errorLower.includes('contract') &&
+            (errorLower.includes('not found') || 
+             errorLower.includes('does not exist') ||
+             errorLower.includes('doesn\'t exist'))
+          ) {
+            throw new TrustFlowError(
+              `Contract ${this.contractId} does not exist on network ${this.network}`,
+              'NOT_FOUND',
+            );
+          }
+          // Other simulation errors (e.g. method not found) mean the contract exists
+          this.logger.debug('Contract exists (simulation returned expected error)', {
+            contractId: this.contractId,
+          });
+        }
+      } catch (error) {
+        if (error instanceof TrustFlowError && error.code === 'NOT_FOUND') {
+          throw error;
+        }
+        // Log but don't fail on contract verification errors - they might be false positives
+        this.logger.warn('Contract verification encountered an error', { error });
+      }
+
       this._connected = true;
       this.logger.info('Connected to Stellar network', { network: this.network });
     } catch (error) {
@@ -472,6 +531,7 @@ export class TrustFlowClient {
       // A timeout is its own diagnosis — keep the `TIMEOUT` code instead of
       // burying it under a generic connection failure.
       if (error instanceof TrustFlowError && error.code === 'TIMEOUT') throw error;
+      if (error instanceof TrustFlowError && error.code === 'NOT_FOUND') throw error;
       throw new TrustFlowError('Failed to connect to Stellar network', 'CONNECTION_ERROR', error);
     }
   }
@@ -483,6 +543,109 @@ export class TrustFlowClient {
    */
   isConnected(): boolean {
     return this._connected;
+  }
+
+  /**
+   * Performs a lightweight health check of the SDK's configured RPC and contract.
+   * Returns diagnostic information about connectivity and contract existence without
+   * changing the client's connection state.
+   *
+   * Useful for monitoring/status endpoints in server-side integrations:
+   * this method gives a single call to verify "is everything reachable right now?"
+   *
+   * @returns Health status including RPC reachability, contract existence, and latency
+   *
+   * @example
+   * ```typescript
+   * // Express health endpoint
+   * app.get('/health', async (req, res) => {
+   *   const health = await client.healthCheck();
+   *   res.status(health.ok ? 200 : 503).json(health);
+   * });
+   * ```
+   *
+   * @example
+   * ```typescript
+   * // Fastify health endpoint
+   * fastify.get('/health', async (request, reply) => {
+   *   const health = await client.healthCheck();
+   *   return reply.code(health.ok ? 200 : 503).send(health);
+   * });
+   * ```
+   */
+  async healthCheck(): Promise<{
+    ok: boolean;
+    rpcReachable: boolean;
+    contractExists: boolean;
+    latencyMs: number;
+  }> {
+    const startTime = Date.now();
+    let rpcReachable = false;
+    let contractExists = false;
+
+    try {
+      // Check RPC health
+      const health = await withTransientRetry(
+        () => this.getSorobanServer().getHealth(),
+        { timeoutMs: this.timeoutMs },
+        this.retryConfig,
+        'soroban.health',
+      );
+      rpcReachable = health.status === 'healthy';
+
+      if (rpcReachable) {
+        // Verify contract exists by attempting a lightweight simulation
+        // We'll use Contract.getContractData which is a minimal read operation
+        try {
+          const contract = new rpc.Contract(this.contractId);
+          const tx = new rpc.TransactionBuilder(
+            new rpc.Account(
+              // Use a dummy source account for simulation only
+              'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
+              '0',
+            ),
+            {
+              fee: '100',
+              networkPassphrase: this.networkPassphrase,
+            },
+          )
+            .addOperation(contract.call('nonexistent_method_for_health_check'))
+            .setTimeout(30)
+            .build();
+
+          const simulation = await this.getSorobanServer().simulateTransaction(tx);
+          
+          // If we get a simulation response (even an error), the contract exists
+          // A nonexistent contract returns a specific "Contract not found" error
+          if (rpc.Api.isSimulationError(simulation)) {
+            // Check if it's a "contract not found" error vs other errors
+            contractExists = !simulation.error?.includes('Contract') && 
+                            !simulation.error?.includes('not found') &&
+                            !simulation.error?.includes('does not exist');
+          } else {
+            // Success or restore needed means contract exists
+            contractExists = true;
+          }
+        } catch (error) {
+          // Network error during contract check - contract existence unknown
+          this.logger.debug('Contract existence check failed', { error });
+          contractExists = false;
+        }
+      }
+    } catch (error) {
+      this.logger.debug('Health check failed', { error });
+      // rpcReachable and contractExists remain false
+    }
+
+    const latencyMs = Date.now() - startTime;
+    const ok = rpcReachable && contractExists;
+
+    return {
+      ok,
+      rpcReachable,
+      contractExists,
+      latencyMs,
+    };
   }
 
   /**
