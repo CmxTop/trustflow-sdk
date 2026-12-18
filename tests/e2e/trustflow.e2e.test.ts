@@ -13,16 +13,18 @@ import { TransactionPipeline } from '../../src/tx-pipeline';
 import {
   createE2EClient,
   createFundedAccount,
+  E2E_TIMEOUTS,
   eventually,
   useE2ENetwork,
   waitForNetwork,
 } from './support/network';
 
-// Covers the readiness wait (180s) plus funding two accounts.
-const SETUP_TIMEOUT_MS = 240_000;
+// Covers the readiness wait (default 180s) plus funding two accounts.
+const SETUP_TIMEOUT_MS = E2E_TIMEOUTS.readyTimeoutMs + 60_000;
 const TRANSFER_STROOPS = 10_000_000n; // 1 XLM
 
 useE2ENetwork();
+jest.retryTimes(E2E_TIMEOUTS.testRetries, { logErrorsBeforeRetry: true });
 
 describe('TrustFlow SDK against a live Stellar network', () => {
   const client = createE2EClient();
@@ -103,7 +105,10 @@ describe('TrustFlow SDK against a live Stellar network', () => {
         ),
       ],
       signers: [sender],
-      submit: { pollAttempts: 30, pollIntervalMs: 1_000 },
+      submit: {
+        pollAttempts: E2E_TIMEOUTS.confirmPollAttempts,
+        pollIntervalMs: E2E_TIMEOUTS.confirmPollIntervalMs,
+      },
     });
 
     if (!result.ok) {

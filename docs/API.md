@@ -171,7 +171,8 @@ types.
 - Also available as `client.storage.upload(file)` on `TrustFlowClient` (configure via `new TrustFlowClient({ ipfs: { apiKey } })`)
 
 ## Contract Bindings
-- `client.createContractBinding(specEntries, contractId?)` — builds a spec-driven `SorobanContractClient` (`methods.*`, `read_*`, `simulate_*`); also `createContractBinding`, `SorobanSpec`, `AbstractContractClient` and `generateTypeScriptBindings` from the root entry
+- `createContractBinding(client, specEntries, contractId?)` from `@trustflow/sdk/contract` — builds a spec-driven `SorobanContractClient` (`methods.*`, `read_*`, `simulate_*`). The same subpath exports `SorobanSpec`, `AbstractContractClient`, `generateTypeScriptBindings`, `invokeContract`, `readContractState` and the `build*Args` helpers; import only what you call and the rest is tree-shaken (#736)
+- `client.createContractBinding(specEntries, contractId?)` — **deprecated**: keeps the Soroban spec parser (~20 KB minified) in every bundle that imports `TrustFlowClient`; use the standalone function above. See [the #736 spike](./spikes/issue-736-contract-bundle-size.md) for the size breakdown
 - See [CONTRACT_BINDINGS.md](./CONTRACT_BINDINGS.md) for obtaining spec entries, the JS-to-Soroban type-mapping table and known gaps
 
 ## EscrowBuilder
@@ -187,7 +188,7 @@ const gigB = template.setAmount('20').build();
 gigA.amountXLM; // '10' — unaffected by gigB
 ```
 
-Throws `TrustFlowError` (`VALIDATION_ERROR`) when a required field is missing.
+Throws `TrustFlowError` (`VALIDATION_ERROR`) when a required field is missing. A deadline set with `setDeadline(blocks)` must be a positive whole number of ledgers. `build()` rejects `0`, negative, fractional and non-finite values with `error.field === 'deadlineBlocks'` (#711), instead of letting the contract reject them at submission.
 
 ## EscrowMonitor
 - `.on(event, handler)` — subscribe to escrow events; `handler` is narrowed to that event's payload
@@ -398,13 +399,14 @@ const uri = generateSep7Uri(preparedXdr, {
 
 ### Exported Functions
 
-- `connectWallet(walletType?)` — Initiates connection to a specified wallet
+- `connectWallet(walletType?, options?)` — Initiates connection to a specified wallet
   - `walletType` (optional): One of 'freighter', 'albedo', 'xbull', 'manual'; defaults to 'freighter'
+  - `options.onAccountChange` (optional, `ConnectWalletOptions`): Freighter only — called with the new public key when the user switches accounts in the extension. The SDK keeps a single `message` listener on `window` for this; a later `connectWallet` call replaces it and `disconnectWallet()` removes it, so connect/disconnect cycles never leak listeners (#737)
   - Returns a `WalletConnection` (plain data object with type, publicKey, and network)
   - **Throws** `TrustFlowError` with code 'UNAUTHORIZED' if wallet not supported or not installed
   
 - `disconnectWallet()` — Disconnects from the currently connected wallet
-  - Most Stellar wallets don't expose a disconnect API, so this is a no-op in practice
+  - Most Stellar wallets don't expose a disconnect API, so this clears SDK-local state only, including removing the account-change listener registered by `connectWallet`
   
 - `getFreighter()` — Gets the Freighter wallet adapter (the low-level API)
   - Throws `TrustFlowError` if Freighter is not installed
@@ -446,13 +448,18 @@ const uri = generateSep7Uri(preparedXdr, {
     disconnect(): Promise<void>;
   }
   ```
-- `createFreighterAdapter()` — Returns a `WalletAdapter` backed by the injected Freighter extension (#435).
+- `createFreighterAdapter(options?)` — Returns a `WalletAdapter` backed by the injected Freighter extension (#435).
   The extension is looked up on each call. `isAvailable()` resolves `false` when it is missing; the other
   methods throw `TrustFlowError` with code `UNAUTHORIZED`.
+  - `options.network` (`FreighterAdapterOptions`): the network your client is configured for (pass `client.network`).
+    Before the wallet is prompted, `sign(xdr, network)` requires `network` to be a known network, to match
+    `options.network`, and to match the network Freighter is on; any mismatch throws `SIGNING_ERROR` without a
+    sign prompt (#738). A raw XDR does not embed its network passphrase, so for a full passphrase check sign a
+    `Transaction` object with `signWithFreighter` instead.
   ```typescript
   import { createFreighterAdapter } from '@trustflow/sdk/wallet';
 
-  const adapter = createFreighterAdapter();
+  const adapter = createFreighterAdapter({ network: client.network });
   if (await adapter.isAvailable()) {
     const { publicKey } = await adapter.connect();
   }
@@ -484,6 +491,44 @@ try {
   }
 }
 ```
+
+## Account Summary (#774)
+
+- `client.getAccountSummary({ account? })` — Returns `{ address, balanceXlm, sequence, subentryCount, trustlines }` from one Horizon request. `trustlines` lists credit-asset balances (`{ assetCode, assetIssuer, balance, limit }`); liquidity-pool shares are excluded. An unfunded account throws `ACCOUNT_NOT_FOUND`.
+- `fetchAccountSummary(address, network, retry?, horizonUrl?, timeoutMs?)` — The same request without a client, from `@trustflow/sdk`.
+
+## Testnet Funding, Keypair Preview and Sponsored Accounts (#770, #771, #775)
+
+- `fundTestnetAccount(address, { friendbotUrl?, timeoutMs? })` — Funds a testnet account through friendbot and is idempotent. Resolves `{ status: 'funded', hash }` for a new account and `{ status: 'already_funded' }` when friendbot reports the account already exists. Other failures throw `CONNECTION_ERROR`. Testnet only. `TESTNET_FRIENDBOT_URL` holds the default URL.
+- `previewNewAccount()` — Generates a keypair and returns only `{ publicKey }`. Use it for a preview. If the account will be used, generate a `Keypair` directly and keep its secret.
+- `buildSponsoredAccountOperations({ sponsor, newAccount })` — Prototype. Returns the begin-sponsoring, zero-balance create and end-sponsoring operations for sponsored account creation. Build the transaction with the sponsor as source, then sign it with both keys. The sponsor pays the reserve. See the [sponsored reserves spike](spikes/issue-775-sponsored-reserves.md).
+
+## Batch CSV Helpers (`@trustflow/sdk/utils`, #777)
+
+Validate every row before the first submission, so a malformed row never leaves earlier rows half-submitted.
+
+- `parseCsv(text)` / `parseCsvRecords(text)` — Parse CSV with quoted fields and a header row into records keyed by column name. Width mismatches are reported together.
+- `validateBatchRows(rows, validate)` — Runs `validate(row, rowNumber)` on every row. If any row fails, it throws `VALIDATION_ERROR` listing all failures, and submits nothing.
+- `submitBatchRows(rows, submit)` — Submits in order and stops at the first failure. Returns `{ results, submitted, failedRow?, error? }`; resume with `rows.slice(failedRow - 1)`.
+- `runCsvBatch(text, { validate, submit })` — Parse, validate, then submit.
+
+Row numbers are 1-based and count data rows only.
+
+## Project Scaffold (`npx @trustflow/sdk init`, #779)
+
+Run `npx @trustflow/sdk init` in an empty directory to write `trustflow.config.mjs`, `trustflow-quickstart.mjs` and `.env.example`. An existing file is never overwritten silently: the command asks in a terminal and refuses without one. Pass `--force` to overwrite without asking.
+
+## Balance Formatting
+
+- `formatBalance(amount, options?)` — Formats an XLM balance string (such as the one `getBalance` returns) for display (#739)
+  - `options.decimals` (`FormatBalanceOptions`): maximum fraction digits, 0–7; defaults to 7 (every stroop)
+  - Extra digits are truncated, never rounded up, so a balance is never overstated
+  - A nonzero balance below the display precision is shown as `'< 0.01'` (for `decimals: 2`) rather than `'0'`, so it stays distinguishable from an empty account
+  ```typescript
+  const balance = await client.getBalance(address); // '0.0000100' (100 stroops)
+  formatBalance(balance);                 // '0.00001'
+  formatBalance(balance, { decimals: 2 }); // '< 0.01'
+  ```
 
 ## Event Parsing Utilities (`src/events.ts`)
 
@@ -719,10 +764,17 @@ callers get a typed, actionable `error.code` (e.g. `ASSEMBLY_ERROR`, `SIMULATION
   transaction in progressively higher fee-bump envelopes when confirmation polling times
   out. Each step reads the latest Soroban RPC p90 inclusion fee and multiplies the previous
   base fee (default multiplier: 2); `onFeeBump` receives the old/new hashes and fee details.
+  A `txBAD_SEQ` rejection of an envelope that is already on ledger resolves as success with
+  the original ledger (#765). Pass `signal` (an `AbortSignal`) to stop confirmation polling and
+  further fee bumps. An aborted submission resolves with a `SUBMISSION_ERROR` that names the
+  hash, and the transaction may still confirm (#766). `onProgress(stage)` is called once with
+  `broadcasting` when the envelope is sent and once with `confirming` when polling starts, so a
+  UI can show where a submission is. A fee-bump escalation reports both again (#768).
 - `.run(params)` — convenience method chaining assemble → prepare → sign → submit; when
   submission fails for a fee-related reason (`TRY_AGAIN_LATER`, insufficient fee) and
   `submit.feeBump` is configured, automatically builds, signs, and resubmits a fee-bump
-  transaction before giving up
+  transaction before giving up. Without a pinned `baseFee`, that bump escalates from current
+  Soroban RPC fee stats rather than the fee the node just rejected (#767)
 
 ```typescript
 import { TransactionPipeline, TrustFlowClient } from '@trustflow/sdk';
@@ -1017,6 +1069,16 @@ Fetches and manages a user's profile from the backend API:
 - Automatically re-fetches when `address` changes, resetting state appropriately.
 - `update(params)` — updates the user's profile via `ProfileClient.updateProfile`.
 
+### `useDisputeStatus` (#783)
+```typescript
+const { dispute, status, loading, error, refresh } = useDisputeStatus(disputeClient, escrowId, { interval: 5000 });
+```
+Polls the backend for a dispute's status, built on `usePolling`:
+- Polling **pauses while the tab is hidden** and fetches once when the tab is shown again. Pass `pauseWhenHidden: false` to keep polling in the background.
+- Polling stops once the dispute is `resolved` or `cancelled`.
+- `source` is anything with `getDispute(escrowId)`, so a `DisputeClient` works directly. Pass `null` as `escrowId` to stay idle.
+- A failed fetch sets `error` and polling continues, so a transient outage recovers on its own.
+
 ### `useJuror`
 ```typescript
 const { loading, error, vote, createVoteCommitment, revealVote } = useJuror(jurorClient);
@@ -1068,6 +1130,9 @@ Import offline test doubles and helpers:
 
 ```typescript
 import {
+  createMockTrustFlowClient,
+  createMockEscrowClient,
+  createMockJurorClient,
   createMockHorizonServer,
   createMockSorobanServer,
   MockWalletAdapter,
@@ -1080,6 +1145,11 @@ import {
 ```
 
 See [docs/TESTING.md](./TESTING.md) for full usage examples.
+
+## Utilities & Event Emitter
+
+- `deepEqual(a: unknown, b: unknown): boolean` — deep structural equality helper with explicit support for `bigint` primitives, boxed `BigInt` objects, `NaN`, arrays, plain objects, `Date`, `RegExp`, `Map`, `Set`, TypedArrays, and circular references. Exported from both `@trustflow/sdk` and `@trustflow/sdk/utils`.
+- `TrustFlowEventEmitter<TEvents>` / `TrustFlowEventListener<TPayload>` — typed event emitter (`on`, `once`, `off`, `emit`, `listenerCount`, `removeAllListeners`) where `.off(event, listener)` safely cancels listeners registered via `.once(event, listener)` using the original listener reference. `EscrowMonitor.once(type, handler)` provides the same `.once()` / `.off()` semantics.
 
 ## Gig Search & Filter Options
 

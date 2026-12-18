@@ -17,8 +17,13 @@ import { SimpleCache } from './utils/cache';
 import { AccountManager } from './accounts/manager';
 import type { AccountContext, AccountOptions, AddAccountInput } from './accounts/types';
 import { assertStellarAddress } from './utils/validation';
-import { fetchAccountInfo, type AccountInfo } from './stellar/account';
-import { NETWORK_CONFIGS } from './stellar/network';
+import {
+  fetchAccountInfo,
+  fetchAccountSummary,
+  type AccountInfo,
+  type AccountSummary,
+} from './stellar/account';
+import { NETWORK_CONFIGS, rpcUrlMatchesPassphrase } from './stellar/network';
 import { withTransientRetry } from './utils/node-retry';
 import {
   assertWebCryptoSupport,
@@ -30,6 +35,18 @@ import type { ApiRetryConfig } from './utils/http';
 
 /** Default TTL for opt-in Horizon balance caching. */
 export const DEFAULT_BALANCE_CACHE_TTL_MS = 5_000;
+
+/** True when a Horizon load failure means the account has never been funded. */
+function isAccountNotFoundError(error: unknown): boolean {
+  if (error instanceof TrustFlowError) {
+    return error.code === 'ACCOUNT_NOT_FOUND' || error.code === 'NOT_FOUND';
+  }
+  if (!error || typeof error !== 'object') return false;
+  const e = error as { name?: string; message?: string; response?: { status?: number } };
+  if (e.name === 'NotFoundError') return true;
+  if (e.response?.status === 404) return true;
+  return /account not found|not found/i.test(String(e.message ?? ''));
+}
 
 /** Controls cache behavior for a single balance lookup. */
 export interface GetBalanceOptions {
@@ -189,6 +206,21 @@ export class TrustFlowClient {
     this._networkPassphrase = config.networkPassphrase ?? NETWORK_PASSPHRASES[this.network];
     if (typeof this._networkPassphrase !== 'string' || !this._networkPassphrase.trim()) {
       throw new TrustFlowError('networkPassphrase must not be empty', 'INVALID_CONFIG');
+    }
+
+    // Issue #759 — warn when both rpcUrl and networkPassphrase are explicitly
+    // supplied and the rpcUrl's hostname matches a well-known network whose
+    // canonical passphrase differs from the one provided.  This combination
+    // cannot work: transactions signed with the wrong passphrase are invalid on
+    // the target network, and the resulting failures are confusing to diagnose.
+    if (config.rpcUrl && config.networkPassphrase) {
+      if (!rpcUrlMatchesPassphrase(config.rpcUrl, config.networkPassphrase)) {
+        logger.warn(
+          'rpcUrl and networkPassphrase appear to target different networks. ' +
+            'Transactions signed with this configuration will be rejected. ' +
+            `rpcUrl: "${config.rpcUrl}", networkPassphrase: "${config.networkPassphrase}"`,
+        );
+      }
     }
     this.apiBaseUrl = config.apiBaseUrl;
     this.apiKey = config.apiKey;
@@ -503,7 +535,9 @@ export class TrustFlowClient {
    * @param address - Stellar public key (G... address)
    * @param options - Set `skipCache` to bypass a configured balance cache, and
    *   `account` to read/write a specific account's cache entry
-   * @returns Balance in XLM as a string
+   * @returns Balance in XLM as a string, at Horizon's full 7-decimal precision
+   *   (e.g. `'0.0000100'` for 100 stroops). To show it with fewer decimals, use
+   *   `formatBalance`, which never turns a nonzero balance into a zero string (#739).
    * @throws {TrustFlowError} If the account doesn't exist or network error occurs
    *
    * @example
@@ -539,6 +573,15 @@ export class TrustFlowClient {
     } catch (error) {
       // Keep a timeout distinguishable from a balance-fetch failure.
       if (error instanceof TrustFlowError && error.code === 'TIMEOUT') throw error;
+      // Distinguish "account does not exist" from a genuine zero balance (#938).
+      if (isAccountNotFoundError(error)) {
+        throw new TrustFlowError(
+          `Account ${address} does not exist (not yet funded)`,
+          'ACCOUNT_NOT_FOUND',
+          error,
+          'address',
+        );
+      }
       throw new TrustFlowError(
         `Failed to fetch balance for ${address}`,
         'BALANCE_FETCH_ERROR',
@@ -588,6 +631,63 @@ export class TrustFlowClient {
       if (error instanceof TrustFlowError && error.code === 'TIMEOUT') throw error;
       throw new TrustFlowError(
         `Failed to fetch account info for ${account.address}`,
+        'CONNECTION_ERROR',
+        error,
+      );
+    }
+  }
+
+  /**
+   * Fetches the active (or named) account's balance, sequence number,
+   * subentry count and trustlines in **one** Horizon request.
+   *
+   * Use this instead of stitching together {@link TrustFlowClient.getBalance}
+   * and {@link TrustFlowClient.getAccountInfo} when you need more than one of
+   * these fields. Retries and timeouts follow the same rules as
+   * `getAccountInfo`.
+   *
+   * @param options - `account` to target a specific account; defaults to active
+   * @returns The account summary; `trustlines` lists credit-asset balances only
+   * @throws {TrustFlowError} `ACCOUNT_NOT_FOUND` when the account has not been
+   *   funded (Horizon `404`), `ACCOUNT_NOT_FOUND` when no account is resolved,
+   *   `CONNECTION_ERROR` when Horizon stays unreachable, or `TIMEOUT`
+   *
+   * @example
+   * ```typescript
+   * const summary = await client.getAccountSummary();
+   * console.log(`${summary.balanceXlm} XLM, ${summary.subentryCount} subentries`);
+   * for (const line of summary.trustlines) {
+   *   console.log(line.assetCode, line.balance);
+   * }
+   * ```
+   */
+  async getAccountSummary(options: AccountOptions = {}): Promise<AccountSummary> {
+    const account = this.accounts.require(options.account);
+    try {
+      return await withTransientRetry(
+        () =>
+          fetchAccountSummary(
+            account.address,
+            this.network,
+            this.retryConfig,
+            this.horizonUrl,
+            this.timeoutMs,
+          ),
+        undefined,
+        this.retryConfig,
+        'horizon.accountSummary',
+      );
+    } catch (error) {
+      // A missing account and a timed-out fetch keep their own codes; only
+      // genuine transport failures are reported as connection errors.
+      if (
+        error instanceof TrustFlowError &&
+        (error.code === 'TIMEOUT' || error.code === 'ACCOUNT_NOT_FOUND')
+      ) {
+        throw error;
+      }
+      throw new TrustFlowError(
+        `Failed to fetch account summary for ${account.address}`,
         'CONNECTION_ERROR',
         error,
       );
@@ -764,6 +864,12 @@ export class TrustFlowClient {
    * const binding = client.createContractBinding(specXdrEntries);
    * const res = await binding.methods.create_escrow({ depositor, beneficiary, amount, duration }, caller);
    * ```
+   *
+   * @deprecated Use the standalone `createContractBinding(client, specEntries)`
+   *   from `@trustflow/sdk/contract` instead. Because this method lives on the
+   *   client class, every app that imports `TrustFlowClient` ships the Soroban
+   *   spec parser (~20 KB minified) whether or not it ever builds a binding;
+   *   removing it in a future major release lets bundlers drop that code (#736).
    */
   createContractBinding<T extends Record<string, any> = Record<string, any>>(
     specEntries: (xdr.ScSpecEntry | string | Uint8Array | Buffer)[],

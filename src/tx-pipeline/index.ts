@@ -7,10 +7,12 @@ export type {
   FeeEstimate,
   FeeRange,
   PipelineResult,
+  PipelineStage,
   PipelineSubmission,
   PrepareOptions,
   RetryPolicy,
   RunPipelineParams,
   SubmitOptions,
+  SubmitWhenReadyOptions,
   SubmittableTransaction,
 } from './types';

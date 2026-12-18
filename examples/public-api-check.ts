@@ -6,7 +6,17 @@ import type {
   WebAuthnSignatureResponse,
 } from '@trustflow/sdk';
 import { nativeToScVal } from '@stellar/stellar-sdk';
-import { toBeValidScVal } from '@trustflow/sdk/testing';
+import {
+  createMockEscrowClient,
+  createMockJurorClient,
+  createMockTrustFlowClient,
+  toBeValidScVal,
+} from '@trustflow/sdk/testing';
+import type {
+  MockEscrowClient,
+  MockJurorClient,
+  MockTrustFlowClient,
+} from '@trustflow/sdk/testing';
 
 // Compiled by examples:check without the repository's private Jest matcher setup.
 const manager = new WebAuthnManager();
@@ -23,6 +33,11 @@ const credential: WebAuthnCredentialOptions = {
 const signature: WebAuthnSignatureResponse = { signature: 'signature', counter: 1 };
 manager.createRegistrationChallenge(registration);
 manager.verifySignature(credential, signature);
+
+const mockClient: MockTrustFlowClient = createMockTrustFlowClient();
+const mockEscrow: MockEscrowClient = createMockEscrowClient();
+const mockJuror: MockJurorClient = createMockJurorClient();
+void [mockClient, mockEscrow, mockJuror];
 
 expect.extend({ toBeValidScVal });
 expect(nativeToScVal(100n, { type: 'i128' })).toBeValidScVal();

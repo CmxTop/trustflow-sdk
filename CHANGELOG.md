@@ -2,6 +2,61 @@
 
 ## [Unreleased]
 
+### E2E polling resilience, type-safe client mocks, BigInt deep equality, and `.once()` / `.off()` listener removal (#794, #796, #801, #807)
+
+- Issue #794: Replaced the brittle 15s fixed retry loop in `tests/e2e/support/network.ts` with configurable timeout-based `eventually()` polling (default 60s with capped exponential backoff), added `getE2ETimeouts()` / `E2E_TIMEOUTS` / `parsePositiveIntEnv()` and `withE2ERetry()`, raised the default `jest.e2e.config.js` timeout to `180_000ms` (overridable via `E2E_TEST_TIMEOUT_MS`), and wired `jest.retryTimes` and configurable confirmation polling into `tests/e2e/trustflow.e2e.test.ts`.
+- Issue #796: Added framework-agnostic, type-safe client mock factories `createMockTrustFlowClient`, `createMockEscrowClient`, and `createMockJurorClient` (along with `PublicInterface`, `MockTrustFlowClient`, `MockEscrowClient`, and `MockJurorClient`) to `@trustflow/sdk/testing`, backed by `satisfies` checks and a compile-time drift guard (`tests/types/testing-mocks-drift.ts`). Fixed duplicate object keys in `createMockHorizonServer` and added Jest and Vitest examples to `docs/TESTING.md`.
+- Issue #801: Added `deepEqual()` (exported from `@trustflow/sdk` and `@trustflow/sdk/utils`) with explicit support for `bigint` primitives, boxed `BigInt` objects, `NaN`, `Date`, `RegExp`, `Map`, `Set`, TypedArrays, and circular references, and updated `replaceEqualDeep()` in `src/hooks/structuralSharing.ts` to preserve referential identity for `bigint` and boxed `BigInt` payloads.
+- Issue #807: Added typed `.once()` support to `EscrowMonitor` with internal wrapper tracking so `.off(type, handler)` cleanly removes one-time handlers before delivery and is an idempotent no-op after auto-fire, and exported `TrustFlowEventEmitter` (`TrustFlowEventListener`) with identical `.once()` / `.off()` guarantees.
+
+### Transaction pipeline: duplicate submits, abort, fee-rejection bumps and progress (#765, #766, #767, #768)
+
+- Issue #765: A resubmitted envelope that the node rejects with `txBAD_SEQ` now resolves as success when a lookup shows an earlier broadcast of it landed. `submit()` returns that ledger, so an idempotent retry no longer throws. Before, `run()` treated the rejection as a stale sequence and rebuilt a new transaction, which could run the operation a second time. An envelope that is not on ledger keeps its `SUBMISSION_ERROR`.
+- Issue #766: Added `SubmitOptions.signal`. Aborting it stops confirmation polling, including the wait between polls, and sends no further fee-bump envelopes. The submission resolves with a `SUBMISSION_ERROR` that names the hash, and the transaction may still confirm. Before, the polling loop kept calling RPC after the caller had moved on. `run()` also stops before rebuilding or fee-bumping once its signal aborts.
+- Issue #767: A fee-rejection bump with no pinned `baseFee` now escalates from current fee stats, using the same formula as a timeout bump. Before, it reused the rejected fee, which could be too low when congestion was rising. A pinned `baseFee` is still used unchanged. If fee stats can't be read, the bump falls back to the rejected fee, as before.
+- Issue #768: Added `SubmitOptions.onProgress(stage)` and the `PipelineStage` type (`'broadcasting' | 'confirming'`). It is called once when an envelope is sent and once when polling for it starts. A fee-bump escalation reports both stages again. Assembly, simulation and signing run before `submit()` and are not reported. A throwing callback is logged and ignored. Added [`examples/submit-progress.ts`](examples/submit-progress.ts), a console progress bar.
+
+### Dispute status polling, deadline validation and Node entry spike (#711, #780, #781, #783)
+
+- Issue #783: Added `useDisputeStatus(source, escrowId, { interval, pauseWhenHidden })` to `@trustflow/sdk/react`, built on `usePolling`. It pauses while the tab is hidden and fetches once when the tab is shown again, so background tabs stop sending requests. Polling stops once the dispute is `resolved` or `cancelled`. The issue's hook did not exist in `src/` before this change.
+- Issue #711: `EscrowBuilder.build()` now throws `VALIDATION_ERROR` (`field: 'deadlineBlocks'`) when the deadline set with `setDeadline()` is zero, negative, fractional or not finite. Before, the bad value reached the contract and failed as an opaque contract error at submission.
+- Issue #781: Could not reproduce on the current code. `useEscrow` takes only a client and fetches only when asked, so no inline options object can cause a refetch. Added a regression test that re-rendering with new client objects makes no escrow calls.
+- Issue #780: Added the [Node entrypoint spike](docs/spikes/issue-780-node-entrypoint.md). Only `createHttpAgent`, `createHttpsAgent` and `configureAxiosConnectionPool` need Node. The `browser`, `workerd` and `edge-light` conditions already route `@trustflow/sdk/node` to a stub (#776). The spike recommends keeping the two entries separate. Bundle sizes were not measured.
+
+### `useWallet` unmount guard (#782)
+
+- Issue #782: `useWallet()` no longer updates `wallet`, `loading`, `error` or `isRejected` when a `connect()` or `disconnect()` settles after its component has unmounted. The promise still resolves or rejects as before, and `disconnect()` still revokes stored sessions. React 18 and 19 no longer log a warning for this, so the change guards against the state update rather than fixing a visible warning.
+
+### Shared polling primitive, `useMultiSigOperation` and `useDeliverableUpload` (#784, #785, #786)
+
+- Issue #786: Added `usePolling(fetchFn, { interval, enabled, pauseWhenHidden, key, stopWhen })` to `@trustflow/sdk/react`. It pauses while the tab is hidden and fetches once when the tab is shown again. Fetches never overlap. Passing a new inline function doesn't restart polling. Results keep the same reference while polls return equal data. The [shared polling spike](docs/spikes/issue-786-shared-polling.md) lists every polling loop in the SDK and the migration plan.
+- Issue #784: Added `useMultiSigOperation(source, operationId)`, built on `usePolling`. `signatures` keeps the same array reference until a signature actually changes, so `React.memo` children don't re-render on unchanged polls. Polling stops once the operation is `submitted` or `expired`.
+- Issue #785: Added `useDeliverableUpload({ storage, submit })`. It pins a file to IPFS with real upload progress, then submits the CID for a milestone. `error.stage` tells pin and submit failures apart, `retrySubmit()` resubmits without re-uploading, and `pinTimeoutMs` ends a stalled pin with an error. `IPFSStorage.upload` accepts `onUploadProgress`. There's a file-input example in `examples/react`.
+
+### Testnet funding, keypair preview, sponsored account builder and broadcast spike (#769, #770, #771, #775)
+
+- Issue #771: Added `fundTestnetAccount(address, { friendbotUrl?, timeoutMs? })`. Friendbot's "account already exists" rejection (`op_already_exists` / `createAccountAlreadyExist`) now resolves `{ status: 'already_funded' }` instead of throwing, so the helper is idempotent. A fresh account resolves `{ status: 'funded', hash }`. Every other failure still throws `CONNECTION_ERROR`, and `TESTNET_FRIENDBOT_URL` is exported.
+- Issue #770: Added `previewNewAccount()`, which generates a keypair and returns only `{ publicKey }`, so no secret reference is returned to the caller. JavaScript strings cannot be overwritten, so this does not erase the secret from memory.
+- Issue #775: Added `buildSponsoredAccountOperations({ sponsor, newAccount })`, which returns the begin-sponsoring, zero-balance create and end-sponsoring operations for CAP-33 sponsored account creation. The sponsor pays the reserve. It is a prototype: it is covered by unit tests, but has not been submitted to testnet. See the [sponsored reserves spike](docs/spikes/issue-775-sponsored-reserves.md).
+- Issue #769: Added the [parallel broadcast spike](docs/spikes/issue-769-parallel-broadcast.md). It recommends deferring parallel broadcast and records the duplicate and bad-sequence rules it would need. No code changed for this issue, and the latency benchmark has not been run.
+
+### Account summary, Node entry guard, batch CSV validation and `init` scaffold (#774, #776, #777, #779)
+
+- Issue #774: Added `client.getAccountSummary()` and `fetchAccountSummary()`. One Horizon request returns `balanceXlm`, `sequence`, `subentryCount` and `trustlines` (credit assets only). A missing account throws `ACCOUNT_NOT_FOUND`. `fetchAccountInfo` keeps its behaviour and now shares the same fetch code.
+- Issue #776: `@trustflow/sdk/node` resolves to a runtime-safe stub under the `workerd`, `edge-light` and `browser` export conditions. Calling `createHttpAgent`, `createHttpsAgent` or `configureAxiosConnectionPool` there throws `UNSUPPORTED_ENVIRONMENT` with a clear message, instead of a bundler error about `node:crypto`. Node imports are unchanged.
+- Issue #777: Added `parseCsv`, `parseCsvRecords`, `validateBatchRows`, `submitBatchRows` and `runCsvBatch` to `@trustflow/sdk/utils`. `runCsvBatch` validates every row before the first submission, so one malformed row rejects the whole file with every bad row listed. A failed submission reports `failedRow` so the batch can resume.
+- Issue #779: Added the `npx @trustflow/sdk init` scaffold, which writes `trustflow.config.mjs`, `trustflow-quickstart.mjs` and `.env.example`. It never overwrites a file without confirmation: it prompts in a terminal, refuses without one, and `--force` overwrites.
+
+### Concurrent `connectWallet()` calls share one wallet prompt (#741)
+
+- Issue #741: `connectWallet()` now reuses the pending connection attempt when it is called again for the same wallet type before that attempt settles, so several components connecting on mount open one Freighter (or Albedo) prompt and all receive the same connection or error. Once the attempt settles, the next call prompts again, so retrying after a rejection still works.
+
+### Wallet guards, balance display and contract bundle size (#736, #737, #738, #739)
+
+- Issue #739: Added `formatBalance(amount, { decimals })` for showing XLM balances. Extra digits are truncated, never rounded up, and a nonzero balance below the display precision shows as `'< 0.01'` instead of `'0'`. `getBalance` already returns Horizon's full 7-decimal string; its JSDoc now says so and points to `formatBalance`.
+- Issue #738: `createFreighterAdapter({ network })` now refuses to sign, before the wallet is prompted, when the requested network is unknown, differs from the configured `network`, or differs from the network Freighter is on. Each case throws `SIGNING_ERROR`.
+- Issue #737: Added `connectWallet('freighter', { onAccountChange })`, which uses a single module-scoped `message` listener on `window`. A later `connectWallet` call replaces the listener and `disconnectWallet()` removes it, so connect/disconnect cycles leave no listeners behind.
+- Issue #736: Added the `@trustflow/sdk/contract` subpath, so apps can import contract bindings and call functions without the parser reaching every `TrustFlowClient` user. `client.createContractBinding()` is now deprecated. Added `npm run size:report` and the [bundle-size spike](docs/spikes/issue-736-contract-bundle-size.md): removing the method in the next major saves 31% (brotli) for `TrustFlowClient` users.
 ### Logger redaction of non-secret `...Key` fields (#581)
 
 - Issue #581: `SDKLogger` no longer redacts every context field whose name contains `key`. Only secret-shaped names (`apiKey`, `api_key`, `secretKey`, `privateKey`, `signingKey`, ...) are redacted alongside `authorization`, `token`, `secret` and `password`, so public values such as `publicKey`, `pubkey` and `keypair` are logged. Secrets nested inside such objects are still redacted.

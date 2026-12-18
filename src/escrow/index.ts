@@ -21,10 +21,26 @@ export { MultiSigEscrowClient } from './multisig';
 export { createEscrow } from './create';
 export { releaseEscrow } from './release';
 export {
+  releaseMilestones,
+  type ReleaseMilestonesParams,
+  type ReleaseMilestonesResult,
+  type MilestoneReleaseError,
+} from './release-milestones';
+export {
   cancelEscrow,
   getEscrow,
   filterUnreleasedMilestones,
   encodeMilestoneIndices,
   type MilestoneCancellationInfo,
 } from './cancel';
+export {
+  getMilestoneStatus,
+  InvalidMilestoneIndexError,
+  type MilestoneStatusEntry,
+} from './milestones';
+export {
+  splitEscrowAmount,
+  type SplitRecipient,
+  type SplitRecipientAmount,
+} from './split';
 export { TrustFlowError } from '../errors';

@@ -23,11 +23,13 @@ import type {
   FeeEstimate,
   FeeRange,
   PipelineResult,
+  PipelineStage,
   PipelineSubmission,
   PrepareOptions,
   RetryPolicy,
   RunPipelineParams,
   SubmitOptions,
+  SubmitWhenReadyOptions,
   SubmittableTransaction,
 } from './types';
 import { logger } from '../utils/logger';
@@ -40,6 +42,14 @@ const DEFAULT_RETRY_POLICY: Required<Omit<RetryPolicy, 'timeoutMs'>> = {
 
 const DEFAULT_POLL_INTERVAL_MS = 1500;
 const DEFAULT_POLL_ATTEMPTS = 10;
+const DEFAULT_FEE_BUMP_MULTIPLIER = 2;
+/**
+ * Lookups made for a transaction the node rejected with `txBAD_SEQ`, before
+ * concluding that it never landed (#765).
+ */
+const LANDED_LOOKUP_ATTEMPTS = 3;
+/** `txBAD_SEQ` in the Stellar XDR `TransactionResultCode` enum. */
+const TX_BAD_SEQ_RESULT_CODE = -5;
 
 function ok<T>(data: T): PipelineResult<T> {
   return { ok: true, data };
@@ -50,6 +60,7 @@ function fail<T>(error: TrustFlowError): PipelineResult<T> {
 }
 
 const FEE_RELATED_PATTERN = /TRY_AGAIN_LATER|insufficient.?fee|tx_insufficient_fee/i;
+const BAD_SEQ_PATTERN = /tx_bad_seq/i;
 
 /**
  * Fee-related failures are the only ones worth escalating to a fee-bump
@@ -60,6 +71,19 @@ const FEE_RELATED_PATTERN = /TRY_AGAIN_LATER|insufficient.?fee|tx_insufficient_f
 function isFeeRelated(error: TrustFlowError): boolean {
   const cause = error.cause instanceof Error ? error.cause.message : '';
   return FEE_RELATED_PATTERN.test(`${error.message} ${cause}`);
+}
+
+/**
+ * Returns true when the submission error is a bad-sequence rejection.
+ *
+ * A `tx_bad_seq` rejection means the cached sequence number diverged from
+ * the real on-chain sequence (e.g. an external transaction advanced it).
+ * The fix is to re-fetch the account and rebuild the transaction, not to
+ * replay the same envelope.
+ */
+function isBadSequence(error: TrustFlowError): boolean {
+  const cause = error.cause instanceof Error ? error.cause.message : String(error.cause ?? '');
+  return BAD_SEQ_PATTERN.test(`${error.message} ${cause}`);
 }
 
 /** Only confirmation-poll exhaustion should trigger a fee bump, not RPC transport timeouts. */
@@ -79,8 +103,49 @@ function isConfirmationPollTimeout(error: unknown): boolean {
   return false;
 }
 
-async function sleep(ms: number): Promise<void> {
-  await new Promise<void>((resolve) => setTimeout(resolve, ms));
+/**
+ * Waits for `ms`, or until `signal` aborts, whichever comes first. It does not
+ * throw on abort; the caller checks the signal itself.
+ */
+async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  await new Promise<void>((resolve) => {
+    const finish = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal?.addEventListener('abort', finish, { once: true });
+  });
+}
+
+/**
+ * The error a submission resolves with once `SubmitOptions.signal` aborts. It
+ * is marked non-retryable: `classifyFailure` would otherwise treat it as a
+ * transport failure, because it carries no code and no cause.
+ *
+ * @param hash - Hash of the broadcast envelope, when one was already broadcast
+ */
+function abortedError(hash?: string): TrustFlowError {
+  const detail =
+    hash === undefined
+      ? 'aborted before broadcast'
+      : `aborted while confirming ${hash}; the transaction may still confirm`;
+  return markTransient(TrustFlowError.submissionFailed(detail), false);
+}
+
+/**
+ * True when a node `ERROR` response carries the `txBAD_SEQ` result code. Reads
+ * the typed XDR, because the error message only names the transaction hash.
+ */
+function hasBadSequenceResult(errorResult: unknown): boolean {
+  try {
+    const result = errorResult as xdr.TransactionResult | undefined;
+    const code = result?.result().switch() as unknown as { value?: unknown } | undefined;
+    return code?.value === TX_BAD_SEQ_RESULT_CODE;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -181,9 +246,9 @@ async function withRetry<T>(
  * parallel. The queue is shared by every `TransactionPipeline` in the current
  * process; it does not coordinate across processes or machines, and the
  * low-level `assemble`/`submit` methods bypass it. Use `queueTimeoutMs` to fail
- * with a `TIMEOUT` error instead of waiting behind a stuck run. There is no
- * abort signal yet, so a run that has started keeps the queue until it reaches
- * a terminal state.
+ * with a `TIMEOUT` error instead of waiting behind a stuck run. A run that has
+ * started keeps the queue until it reaches a terminal state; passing
+ * `submit.signal` ends its confirmation wait early.
  *
  * Every method returns a {@link PipelineResult}, never throws for expected
  * failure modes, so callers get typed, actionable errors without try/catch.
@@ -230,6 +295,8 @@ async function withRetry<T>(
 export class TransactionPipeline {
   private readonly server: rpc.Server;
   private readonly pipelineLogger = logger;
+  /** In-flight broadcast hashes, so a fee-bump can supersede the original entry. */
+  private readonly pendingByHash = new Map<string, string>();
 
   constructor(private readonly client: TrustFlowClient) {
     // Note: the Stellar SDK's `rpc.Server` (v15.x) ignores its `timeout`
@@ -410,15 +477,33 @@ export class TransactionPipeline {
    * multiplier on top of the RPC-reported minimum resource fee. Retries on
    * transient RPC failures using exponential backoff.
    *
+   * When `options.feeBump` is set, the simulation runs against the full
+   * fee-bump wrapper (sponsor-pays) rather than the bare inner transaction,
+   * so resource estimates match the structure that will actually be signed
+   * and submitted (#927). Footprint/auth/fee results are still folded onto
+   * the inner transaction for the inner signers.
+   *
    * @param tx - The assembled, unsigned transaction to prepare
-   * @param options - Resource fee multiplier and retry policy
+   * @param options - Resource fee multiplier, optional fee-bump context, and retry policy
    */
   async prepare(tx: Transaction, options?: PrepareOptions): Promise<PipelineResult<Transaction>> {
     const multiplier = options?.resourceFeeMultiplier ?? DEFAULT_RESOURCE_FEE_MULTIPLIER;
     this.pipelineLogger.debug('Preparing transaction', { resourceFeeMultiplier: multiplier });
     return withRetry(
       async () => {
-        const simulation = await this.server.simulateTransaction(tx);
+        // #927 — simulate the structure that will be submitted. For a
+        // sponsored/fee-bump flow that means the wrapper, not the inner tx.
+        let simTarget: Transaction | FeeBumpTransaction = tx;
+        if (options?.feeBump?.feeSource) {
+          const bump = this.buildFeeBump(tx, {
+            feeSource: options.feeBump.feeSource,
+            baseFee: options.feeBump.baseFee ?? tx.fee,
+          });
+          if (bump.ok) {
+            simTarget = bump.data;
+          }
+        }
+        const simulation = await this.server.simulateTransaction(simTarget);
         if (rpc.Api.isSimulationError(simulation)) {
           throw TrustFlowError.simulationFailed(simulation.error);
         }
@@ -434,6 +519,7 @@ export class TransactionPipeline {
         this.pipelineLogger.debug('Transaction prepared', {
           paddedFee,
           minResourceFee: simulation.minResourceFee,
+          simulatedFeeBump: simTarget !== tx,
         });
         return rpc.assembleTransaction(tx, { ...simulation, minResourceFee: paddedFee }).build();
       },
@@ -515,7 +601,7 @@ export class TransactionPipeline {
       return result;
     }
 
-    const multiplier = feeBumpOptions.feeBumpMultiplier ?? 2;
+    const multiplier = feeBumpOptions.feeBumpMultiplier ?? DEFAULT_FEE_BUMP_MULTIPLIER;
     if (!Number.isFinite(multiplier) || multiplier <= 1) {
       this.pipelineLogger.warn('Invalid fee-bump multiplier; returning the original timeout');
       return result;
@@ -526,26 +612,15 @@ export class TransactionPipeline {
     const multiplierBps = BigInt(Math.round(multiplier * 10_000));
 
     for (let bumpNumber = 1; bumpNumber <= maxFeeBump; bumpNumber++) {
-      const stats = await withRetry(
-        () => this.server.getFeeStats(),
-        options,
-        'submit.feeStats',
-        this.client.timeoutMs,
-      );
-      if (!stats.ok) {
-        this.pipelineLogger.warn('Could not read fee stats for automatic fee bump', {
-          error: stats.error.message,
-        });
-        return result;
-      }
+      // An aborted caller gets no further envelopes.
+      if (options?.signal?.aborted) return result;
+
+      const floor = previousBaseFee > BigInt(tx.fee) ? previousBaseFee : BigInt(tx.fee);
+      const estimate = await this.estimateBumpBaseFee(floor, multiplierBps, options);
+      if (estimate === undefined) return result;
 
       try {
-        const feeStats = stats.data.sorobanInclusionFee.p90 || stats.data.inclusionFee.p90;
-        const networkBaseFee = BigInt(feeStats);
-        const baseline = [previousBaseFee, BigInt(tx.fee), networkBaseFee].reduce((max, fee) =>
-          fee > max ? fee : max,
-        );
-        const baseFee = ((baseline * multiplierBps + 9_999n) / 10_000n).toString();
+        const baseFee = estimate.toString();
         const bumped = this.buildFeeBump(tx, { feeSource: feeBumpOptions.feeSource, baseFee });
         if (!bumped.ok) {
           this.pipelineLogger.warn('Automatic fee-bump construction failed', {
@@ -562,6 +637,8 @@ export class TransactionPipeline {
           attempt: bumpNumber,
           reason: 'confirmation-timeout',
         });
+        // Fee-bump resubmission supersedes the original pending entry.
+        this.pendingByHash.delete(currentEnvelope.hash().toString('hex'));
 
         this.pipelineLogger.info('Resubmitting transaction with a higher fee', {
           bumpNumber,
@@ -588,6 +665,126 @@ export class TransactionPipeline {
     return result;
   }
 
+  /**
+   * Fee for an automatic fee bump: the higher of `floor` and the network's
+   * current p90 inclusion fee, multiplied by `multiplierBps` (basis points).
+   * Returns `undefined` when fee stats cannot be read, so each caller can
+   * choose its own fallback.
+   */
+  private async estimateBumpBaseFee(
+    floor: bigint,
+    multiplierBps: bigint,
+    options?: SubmitOptions,
+  ): Promise<bigint | undefined> {
+    const stats = await withRetry(
+      () => this.server.getFeeStats(),
+      options,
+      'submit.feeStats',
+      this.client.timeoutMs,
+    );
+    if (!stats.ok) {
+      this.pipelineLogger.warn('Could not read fee stats for automatic fee bump', {
+        error: stats.error.message,
+      });
+      return undefined;
+    }
+
+    try {
+      const networkBaseFee = BigInt(
+        stats.data.sorobanInclusionFee.p90 || stats.data.inclusionFee.p90,
+      );
+      const baseline = floor > networkBaseFee ? floor : networkBaseFee;
+      return (baseline * multiplierBps + 9_999n) / 10_000n;
+    } catch (error) {
+      this.pipelineLogger.warn('Could not read fee stats for automatic fee bump', { error });
+      return undefined;
+    }
+  }
+
+  /**
+   * Base fee for a fee-rejection bump that does not pin `baseFee`. It uses the
+   * same escalation as a timeout bump, computed from current fee stats instead
+   * of the fee the network just rejected (#767). Falls back to the inner fee
+   * when no estimate is available.
+   */
+  private async rejectedBumpBaseFee(
+    inner: Transaction,
+    options: FeeBumpOptions,
+    submitOptions?: SubmitOptions,
+  ): Promise<string> {
+    const multiplier = options.feeBumpMultiplier ?? DEFAULT_FEE_BUMP_MULTIPLIER;
+    if (!Number.isFinite(multiplier) || multiplier <= 1) {
+      return inner.fee;
+    }
+    const estimate = await this.estimateBumpBaseFee(
+      BigInt(inner.fee),
+      BigInt(Math.round(multiplier * 10_000)),
+      submitOptions,
+    );
+    return estimate === undefined ? inner.fee : estimate.toString();
+  }
+
+  /**
+   * Looks up a transaction the node rejected with `txBAD_SEQ`, to see whether
+   * an earlier broadcast of the same envelope already landed (#765). Returns
+   * `undefined` when it is not on ledger after a few lookups, so the rejection
+   * stands. A landed transaction that failed on-chain is a terminal error.
+   */
+  private async findLandedLedger(
+    hash: string,
+    options?: SubmitOptions,
+  ): Promise<{ ledger?: number } | undefined> {
+    const intervalMs = options?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    for (let i = 0; i < LANDED_LOOKUP_ATTEMPTS; i++) {
+      if (options?.signal?.aborted) return undefined;
+
+      const lookup = await withRetry(
+        () => this.server.getTransaction(hash),
+        options,
+        'submit.poll',
+        this.client.timeoutMs,
+      );
+      if (!lookup.ok) return undefined;
+      if (lookup.data.status === rpc.Api.GetTransactionStatus.SUCCESS) {
+        return { ledger: lookup.data.ledger };
+      }
+      if (lookup.data.status === rpc.Api.GetTransactionStatus.FAILED) {
+        // Already on ledger and failed: resending would re-run the operation,
+        // so this is terminal rather than a sequence problem.
+        throw TrustFlowError.submissionFailed(`transaction ${hash} failed on-chain`);
+      }
+      if (i < LANDED_LOOKUP_ATTEMPTS - 1) {
+        await sleep(intervalMs, options?.signal);
+      }
+    }
+    return undefined;
+  }
+
+  private submissionResult(
+    tx: SubmittableTransaction,
+    hash: string,
+    attempts: number,
+    ledger?: number,
+  ): PipelineSubmission {
+    return {
+      hash,
+      ledger,
+      feeBumped: tx instanceof FeeBumpTransaction,
+      attempts,
+      feeCharged: tx.fee,
+    };
+  }
+
+  /** Reports a stage to `onProgress`. A throwing callback is logged, never rethrown. */
+  private reportProgress(options: SubmitOptions | undefined, stage: PipelineStage): void {
+    if (!options?.onProgress) return;
+    try {
+      options.onProgress(stage);
+    } catch (error) {
+      this.pipelineLogger.warn('Progress callback failed', { error });
+    }
+  }
+
   private async notifyFeeBump(options: FeeBumpOptions, event: FeeBumpEvent): Promise<void> {
     try {
       await options.onFeeBump?.(event);
@@ -605,16 +802,53 @@ export class TransactionPipeline {
     this.pipelineLogger.debug('Submitting transaction', {
       isFeeBump: tx instanceof FeeBumpTransaction,
     });
+    // The per-RPC timeout bounds the `sendTransaction` call itself. It must
+    // not wrap the whole attempt: that would also cut the confirmation wait
+    // off at the per-request budget and silently override the caller's
+    // `pollTimeoutMs` / `confirmTimeoutMs` (#764). Each `getTransaction` poll
+    // is bounded separately inside `pollForConfirmation`.
+    const rpcTimeoutMs = options?.timeoutMs ?? this.client.timeoutMs;
+    // Each stage is reported once, however many attempts run inside it: a
+    // `TRY_AGAIN_LATER` replay stays in `broadcasting`.
+    let stage: PipelineStage | undefined;
+    const enterStage = (next: PipelineStage): void => {
+      if (next === stage) return;
+      stage = next;
+      this.reportProgress(options, next);
+    };
+
     return withRetry(
       async (attempt) => {
+        if (options?.signal?.aborted) {
+          // Nothing has been broadcast yet, so there is no hash to report.
+          throw abortedError();
+        }
+
+        enterStage('broadcasting');
         this.pipelineLogger.debug('Sending transaction to network', {
           attempt,
           hash: tx.hash?.toString(),
         });
-        const sendResult = await this.server.sendTransaction(tx);
+        const sendResult = await withTimeout(
+          this.server.sendTransaction(tx),
+          rpcTimeoutMs,
+          'pipeline.submit',
+        );
 
         if (sendResult.status === 'ERROR') {
+          if (hasBadSequenceResult(sendResult.errorResult)) {
+            // The envelope is byte-identical to one already broadcast, so an
+            // earlier send probably landed and consumed the sequence number.
+            // Report that result rather than rebuilding a new transaction, which
+            // would run the operation a second time (#765).
+            const landed = await this.findLandedLedger(sendResult.hash, options);
+            if (landed) {
+              this.pendingByHash.delete(sendResult.hash);
+              return this.submissionResult(tx, sendResult.hash, attempt, landed.ledger);
+            }
+          }
           // Terminal: the node evaluated and rejected this envelope.
+          this.pendingByHash.delete(sendResult.hash);
           throw TrustFlowError.submissionFailed(
             `node rejected transaction (${sendResult.hash})`,
             sendResult.errorResult,
@@ -626,19 +860,16 @@ export class TransactionPipeline {
           throw markTransient(TrustFlowError.submissionFailed('node reported TRY_AGAIN_LATER'));
         }
 
-        const ledger = await this.pollForConfirmation(sendResult.hash, options);
+        // Track the broadcast hash so a fee-bump resubmission can supersede it.
+        this.pendingByHash.set(sendResult.hash, sendResult.hash);
 
-        return {
-          hash: sendResult.hash,
-          ledger,
-          feeBumped: tx instanceof FeeBumpTransaction,
-          attempts: attempt,
-          feeCharged: tx.fee,
-        };
+        enterStage('confirming');
+        const ledger = await this.pollForConfirmation(sendResult.hash, options);
+        this.pendingByHash.delete(sendResult.hash);
+        return this.submissionResult(tx, sendResult.hash, attempt, ledger);
       },
-      options,
+      { ...options, timeoutMs: undefined },
       'submit',
-      this.client.timeoutMs,
     );
   }
 
@@ -694,13 +925,82 @@ export class TransactionPipeline {
     return queueDepth(queueKey(this.client.getNetworkPassphrase(), sourceAccount));
   }
 
+  /**
+   * Polls `readyCheck` with exponential backoff until it returns true, then
+   * submits `signedTx` (#928). The poll delay starts at `basePollIntervalMs`
+   * and doubles each consecutive not-ready response, capped at
+   * `maxPollIntervalMs`, so long-pending conditions stop hammering the
+   * caller/RPC at a flat rate.
+   *
+   * @param signedTx - A fully signed transaction (or its base64 envelope XDR)
+   * @param readyCheck - Readiness predicate polled between submissions
+   * @param options - Backoff bounds, poll budget, and submit/confirm options
+   */
+  async submitWhenReady(
+    signedTx: SubmittableTransaction | string,
+    readyCheck: () => boolean | Promise<boolean>,
+    options?: SubmitWhenReadyOptions,
+  ): Promise<PipelineResult<PipelineSubmission>> {
+    let tx: SubmittableTransaction;
+    if (typeof signedTx === 'string') {
+      try {
+        tx = TransactionBuilder.fromXDR(signedTx, this.client.getNetworkPassphrase()) as SubmittableTransaction;
+      } catch (e) {
+        return fail(TrustFlowError.wrap(e, 'SIGNING_ERROR'));
+      }
+    } else {
+      tx = signedTx;
+    }
+
+    const baseInterval = Math.max(1, options?.basePollIntervalMs ?? 500);
+    const maxInterval = Math.max(baseInterval, options?.maxPollIntervalMs ?? 30_000);
+    const maxPolls = Math.max(1, options?.maxReadyPolls ?? 30);
+
+    let delayMs = baseInterval;
+    for (let poll = 1; poll <= maxPolls; poll++) {
+      let ready: boolean;
+      try {
+        ready = Boolean(await readyCheck());
+      } catch (e) {
+        return fail(TrustFlowError.wrap(e));
+      }
+      if (ready) {
+        return this.submit(tx, options);
+      }
+      if (poll < maxPolls) {
+        this.pipelineLogger.debug('submitWhenReady: not ready, backing off', {
+          poll,
+          delayMs,
+        });
+        await sleep(delayMs, options?.signal);
+        if (options?.signal?.aborted) {
+          return fail(abortedError());
+        }
+        delayMs = Math.min(delayMs * 2, maxInterval);
+      }
+    }
+
+    return fail(
+      TrustFlowError.timedOut(
+        maxPolls * baseInterval,
+        'submitWhenReady: readiness condition never met',
+      ),
+    );
+  }
+
   private async execute(params: RunPipelineParams): Promise<PipelineResult<PipelineSubmission>> {
     const assembled = await this.assemble(params, params.prepare);
     if (!assembled.ok) {
       return assembled;
     }
 
-    const prepared = await this.prepare(assembled.data, params.prepare);
+    // #927 — when a fee-bump will wrap the submission, simulate that structure
+    // so the resource estimate matches the envelope that is actually sent.
+    const prepareOpts: PrepareOptions = {
+      ...params.prepare,
+      feeBump: params.prepare?.feeBump ?? params.submit?.feeBump,
+    };
+    const prepared = await this.prepare(assembled.data, prepareOpts);
     if (!prepared.ok) {
       return prepared;
     }
@@ -718,6 +1018,39 @@ export class TransactionPipeline {
     }
 
     this.pipelineLogger.warn('Transaction submission failed', { error: submitted.error.message });
+
+    // An aborted caller must not get a rebuilt or fee-bumped transaction sent
+    // on its behalf.
+    if (params.submit?.signal?.aborted) {
+      return submitted;
+    }
+
+    // Bad-sequence recovery: if the node rejected with tx_bad_seq, the cached
+    // sequence number diverged from the real on-chain value (e.g. an external
+    // transaction advanced it while we were building).  Re-fetch the account
+    // sequence and rebuild the transaction before retrying once.  This is safe
+    // to do unconditionally because the original envelope was never accepted.
+    if (isBadSequence(submitted.error)) {
+      this.pipelineLogger.info('Bad-sequence rejection — re-fetching account sequence', {
+        sourceAccount: params.sourceAccount,
+      });
+      const resynced = await this.assemble(params, params.prepare);
+      if (!resynced.ok) {
+        this.pipelineLogger.warn('Re-assembly after bad-seq failed; returning original error', {
+          error: resynced.error.message,
+        });
+        return submitted;
+      }
+      const reprepared = await this.prepare(resynced.data, prepareOpts);
+      if (!reprepared.ok) {
+        this.pipelineLogger.warn('Re-prepare after bad-seq failed; returning original error', {
+          error: reprepared.error.message,
+        });
+        return submitted;
+      }
+      reprepared.data.sign(...params.signers);
+      return this.submit(reprepared.data, params.submit);
+    }
 
     const feeBumpOptions = params.submit?.feeBump;
     if (!feeBumpOptions || !isFeeRelated(submitted.error)) {
@@ -776,7 +1109,12 @@ export class TransactionPipeline {
       prepared.data = freshTx.build();
     }
 
-    const feeBumped = this.buildFeeBump(prepared.data, feeBumpOptions);
+    // A pinned `baseFee` is used as given. Otherwise the escalation reads
+    // current fee stats rather than reusing the fee that was just rejected (#767).
+    const baseFee =
+      feeBumpOptions.baseFee ??
+      (await this.rejectedBumpBaseFee(prepared.data, feeBumpOptions, params.submit));
+    const feeBumped = this.buildFeeBump(prepared.data, { ...feeBumpOptions, baseFee });
     if (!feeBumped.ok) {
       // The escalation is a recovery attempt: if the fee-bump envelope cannot
       // even be built, the caller still needs the reason the original
@@ -792,10 +1130,12 @@ export class TransactionPipeline {
     await this.notifyFeeBump(feeBumpOptions, {
       previousHash: prepared.data.hash().toString('hex'),
       hash: feeBumped.data.hash().toString('hex'),
-      baseFee: feeBumpOptions.baseFee ?? prepared.data.fee,
+      baseFee,
       attempt: 1,
       reason: 'fee-rejection',
     });
+    // A fee-bump resubmission supersedes the original: drop its pending entry.
+    this.pendingByHash.delete(prepared.data.hash().toString('hex'));
 
     const escalatedSubmission = await this.submit(feeBumped.data, {
       ...params.submit,
@@ -815,10 +1155,14 @@ export class TransactionPipeline {
     hash: string,
     options?: SubmitOptions,
   ): Promise<number | undefined> {
-    const attempts = options?.pollAttempts ?? DEFAULT_POLL_ATTEMPTS;
     const intervalMs = options?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
-    const pollTimeoutMs = options?.pollTimeoutMs;
+    const pollTimeoutMs = options?.pollTimeoutMs ?? options?.confirmTimeoutMs;
     const deadline = pollTimeoutMs !== undefined ? Date.now() + pollTimeoutMs : undefined;
+    // With a caller-provided deadline and no explicit attempt cap, keep
+    // polling until the deadline instead of stopping at the default
+    // 10 x 1500ms budget, which would shorten a longer requested wait (#764).
+    const attempts =
+      options?.pollAttempts ?? (deadline !== undefined ? Infinity : DEFAULT_POLL_ATTEMPTS);
 
     /** True once the overall confirmation deadline has elapsed. */
     const deadlineExpired = (): boolean => deadline !== undefined && Date.now() >= deadline;
@@ -836,6 +1180,8 @@ export class TransactionPipeline {
     });
 
     for (let i = 0; i < attempts; i++) {
+      // Checked every iteration so an aborted caller stops polling promptly (#766).
+      if (options?.signal?.aborted) throw abortedError(hash);
       if (deadlineExpired()) throwDeadline();
 
       const result = await withRetry(
@@ -856,13 +1202,14 @@ export class TransactionPipeline {
         // Terminal: the transaction is on the ledger and failed. Resending it
         // cannot change the result and only confuses double-submit tracking
         // (#245), so this is not marked transient.
+        this.pendingByHash.delete(hash);
         throw TrustFlowError.submissionFailed(`transaction ${hash} failed on-chain`);
       }
 
       if (i < attempts - 1) {
         // Cap the sleep so a long interval still observes the deadline promptly.
         const remaining = deadline === undefined ? intervalMs : Math.max(0, deadline - Date.now());
-        await sleep(Math.min(intervalMs, remaining));
+        await sleep(Math.min(intervalMs, remaining), options?.signal);
       }
     }
 

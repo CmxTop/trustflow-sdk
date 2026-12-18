@@ -99,6 +99,13 @@ const TRANSIENT_FETCH_MESSAGES = [
  */
 const NODE_BUSY_PATTERN = /TRY_AGAIN_LATER|tx_too_early|tx_busy|too early|ledger (?:is )?busy/i;
 
+/**
+ * Client-side argument/type/encoding mismatches (#921). These are deterministic
+ * programming errors: retrying the same call can never succeed.
+ */
+const CLIENT_SIDE_ARG_ERROR_PATTERN =
+  /expects \d+ arguments|got \d+|unknown argument|missing argument|invalid arguments|argument .* must be|argument .* is not|type mismatch|cannot read propert|is not a function|is not iterable|cannot convert|not a number|not a valid/i;
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null
     ? (value as Record<string, unknown>)
@@ -247,6 +254,15 @@ export function classifyFailure(error: unknown): TransientFailure {
   if (name === 'AbortError') {
     return { kind: 'timeout', transient: true, reason: 'request was aborted' };
   }
+  // A TypeError/RangeError from argument encoding is a client-side programming
+  // mistake (#921): replaying it cannot succeed, so fail immediately.
+  if (name === 'TypeError' || name === 'RangeError') {
+    return {
+      kind: 'deterministic',
+      transient: false,
+      reason: name + ' is a client-side argument/type error',
+    };
+  }
 
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
   if (message) {
@@ -256,6 +272,15 @@ export function classifyFailure(error: unknown): TransientFailure {
     }
     if (NODE_BUSY_PATTERN.test(message)) {
       return { kind: 'node-busy', transient: true, reason: 'node deferred the request' };
+    }
+    // Client-side argument/type/encoding mismatches (#921) are knowable on the
+    // first attempt and must never be retried.
+    if (CLIENT_SIDE_ARG_ERROR_PATTERN.test(message)) {
+      return {
+        kind: 'deterministic',
+        transient: false,
+        reason: 'client-side argument/type mismatch',
+      };
     }
   }
 
@@ -318,4 +343,6 @@ const NON_RETRYABLE_SDK_CODES = new Set([
   'AUTH_ERROR',
   'INVALID_CONTRACT_CALL',
   'CIRCUIT_BREAKER_OPEN',
+  // Horizon answered 404: the account does not exist, and retrying cannot change that.
+  'ACCOUNT_NOT_FOUND',
 ]);

@@ -35,6 +35,9 @@
     },
     "./node": {
       "types": "./dist/node/index.d.ts",
+      "workerd": "./dist/node/edge.mjs",
+      "edge-light": "./dist/node/edge.mjs",
+      "browser": "./dist/node/edge.mjs",
       "import": "./dist/node/index.mjs",
       "require": "./dist/node/index.js"
     },
@@ -42,10 +45,17 @@
       "types": "./dist/testing/index.d.ts",
       "import": "./dist/testing/index.mjs",
       "require": "./dist/testing/index.js"
+    },
+    "./contract": {
+      "types": "./dist/contract/index.d.ts",
+      "import": "./dist/contract/index.mjs",
+      "require": "./dist/contract/index.js"
     }
   },
+  "bin": "./bin/trustflow-sdk.js",
   "files": [
-    "dist"
+    "dist",
+    "bin"
   ],
   "repository": {
     "type": "git",
@@ -93,7 +103,8 @@
     "docs": "typedoc",
     "docs:watch": "typedoc --watch",
     "prepublishOnly": "npm run build",
-    "size": "size-limit"
+    "size": "size-limit",
+    "size:report": "node scripts/bundle-report.mjs"
   },
   "size-limit": [
     {

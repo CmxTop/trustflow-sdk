@@ -10,10 +10,17 @@ export default defineConfig({
     'src/wallet/index.ts',
     'src/utils/index.ts',
     'src/testing/index.ts',
+    // Contract bindings and the Soroban spec parser live on their own subpath so
+    // apps that never build a binding don't ship the parser (#736).
+    'src/contract/index.ts',
     // Node-only entry. The only module graph in the package that reaches for
     // `http`/`https`, which is what keeps every other entry polyfill-free in a
     // browser bundle (#webpack5).
     'src/node/index.ts',
+    // Edge / Workers / browser stand-in for the Node entry, selected through the
+    // `workerd`, `edge-light` and `browser` export conditions (#776). It must not
+    // import node:http or node:https.
+    'src/node/edge.ts',
   ],
   format: ['cjs', 'esm'],
   dts: true,

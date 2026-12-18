@@ -10,7 +10,13 @@ export * from './types/contract';
 export * from './types/events';
 // Parser functions (the types come via ./types/events above) so consumers can
 // call parseEvent/parseEvents and get discriminated-union narrowing (#112).
-export { parseEvent, parseEvents, isTrustFlowEvent } from './events';
+export {
+  parseEvent,
+  parseEvents,
+  isTrustFlowEvent,
+  TrustFlowEventEmitter,
+  type TrustFlowEventListener,
+} from './events';
 export * from './types/multisig';
 export * from './types/juror';
 export * from './types/profile';
@@ -33,6 +39,7 @@ export * from './utils/environment';
 export * from './utils/transient';
 export * from './utils/retry';
 export * from './utils/interceptors';
+export * from './utils/deep-equal';
 export * from './tx-pipeline';
 export * from './wallet/mock';
 export { TrustFlowClient } from './client';
@@ -59,4 +66,11 @@ export {
   CidSchema,
   parseRpcResponse,
 } from './schemas';
-export type { CreateEscrowInput, ReleaseEscrowInput, DisputeEscrowInput, ClaimEscrowInput, FundEscrowInput, VoteInput } from './schemas';
+export type {
+  CreateEscrowInput,
+  ReleaseEscrowInput,
+  DisputeEscrowInput,
+  ClaimEscrowInput,
+  FundEscrowInput,
+  VoteInput,
+} from './schemas';

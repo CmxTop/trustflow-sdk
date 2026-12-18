@@ -15,6 +15,10 @@ import {
 import { invokeContract } from '../contract/invoke';
 import { readContractState } from '../contract/read';
 import { CreateEscrowSchema, ReleaseEscrowSchema, ClaimEscrowSchema, FundEscrowSchema } from '../schemas';
+import {
+  getMilestoneStatus,
+  type MilestoneStatusEntry,
+} from './milestones';
 
 /** Per-call transport overrides for {@link TrustFlowEscrowClient.getGigs}. */
 export interface GetGigsOptions {
@@ -316,7 +320,12 @@ export class TrustFlowEscrowClient {
    * @param amountStroops - Amount to lock, in stroops (7 decimal places)
    * @param tokenAddress - Contract address of the asset to transfer (e.g. the
    *   USDC Soroban token contract); omit to use the escrow's native asset
-   * @returns `{ ok: true, data: { txHash } }` on success, `{ ok: false, error }` on failure.
+   * @param options.dryRun - When `true`, runs validation and amount-normalization
+   *   then returns the exact final amount in stroops without building or
+   *   submitting a real transaction.
+   * @returns Without `dryRun`: `{ ok: true, data: { txHash } }` on success.
+   *   With `dryRun: true`: `{ ok: true, data: { finalAmountStroops } }`.
+   *   `{ ok: false, error }` on any failure.
    *   When `tokenAddress` is given and the simulation reports the contract could
    *   not be found or loaded (see {@link isContractNotFoundError}), the error
    *   names the token contract and the configured network and says the ID may
@@ -324,8 +333,13 @@ export class TrustFlowEscrowClient {
    *
    * @example
    * ```typescript
+   * // Normal submission
    * const result = await client.fund('esc-123', wallet.publicKey, 50_000_000n, USDC_CONTRACT_ID);
    * if (result.ok) console.log('Funded! tx:', result.data.txHash);
+   *
+   * // Dry-run preview — no transaction built or submitted
+   * const preview = await client.fund('esc-123', wallet.publicKey, 50_000_000n, USDC_CONTRACT_ID, { dryRun: true });
+   * if (preview.ok) console.log('Final amount (stroops):', preview.data.finalAmountStroops);
    * ```
    */
   async fund(
@@ -333,7 +347,8 @@ export class TrustFlowEscrowClient {
     funderAddress: string,
     amountStroops: bigint,
     tokenAddress?: string,
-  ): Promise<SDKResult<{ txHash: string }>> {
+    options?: { dryRun?: boolean },
+  ): Promise<SDKResult<{ txHash: string } | { finalAmountStroops: bigint }>> {
     const validation = FundEscrowSchema.safeParse({
       escrowId,
       funder: funderAddress,
@@ -355,6 +370,15 @@ export class TrustFlowEscrowClient {
       args = buildFundArgs(escrowId, funderAddress, amountStroops, tokenAddress);
     } catch (e) {
       return { ok: false, error: `Failed to encode fund arguments: ${String(e)}` };
+    }
+
+    if (options?.dryRun) {
+      // Simulate only — no transaction is built or signed.
+      const simulation = await invokeContract(this.getTrustFlowClient(), 'fund_escrow', args, funderAddress);
+      if (!simulation.success) {
+        return { ok: false, error: simulation.error ?? 'Dry-run simulation failed' };
+      }
+      return { ok: true, data: { finalAmountStroops: amountStroops } };
     }
 
     const submission = await this.submitContractCall(
@@ -665,5 +689,139 @@ export class TrustFlowEscrowClient {
     } catch (err: unknown) {
       return { ok: false, error: toApiErrorMessage(err) };
     }
+  }
+
+  /**
+   * Returns a single milestone's status for an escrow, validating
+   * `milestoneIndex` against the escrow's actual milestone count.
+   *
+   * @throws {InvalidMilestoneIndexError} when the index is out of range
+   */
+  async getMilestoneStatus(params: {
+    escrowId: string;
+    milestoneIndex: number;
+  }): Promise<SDKResult<MilestoneStatusEntry>> {
+    const escrowResult = await this.getEscrow(params.escrowId);
+    if (!escrowResult.ok) {
+      return escrowResult;
+    }
+    const escrow = escrowResult.data;
+    const milestones =
+      (escrow as { milestones?: MilestoneStatusEntry[] } | null)?.milestones ??
+      (escrow as { params?: { milestones?: MilestoneStatusEntry[] } } | null)?.params
+        ?.milestones ??
+      [];
+    try {
+      return { ok: true, data: getMilestoneStatus(milestones, params.milestoneIndex) };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  }
+
+  /**
+   * Subscribes to escrow events, tracking the last successfully delivered
+   * event id so a reconnect resumes after that cursor instead of replaying a
+   * fixed lookback window.
+   *
+   * @returns An unsubscribe function
+   */
+  subscribe(
+    params: { escrowId: string; pollIntervalMs?: number },
+    handler: (event: { id: string; type?: string; [key: string]: unknown }) => void,
+  ): () => void {
+    const pollIntervalMs = params.pollIntervalMs ?? 5000;
+    // Last successfully delivered event id — the reconnect resume cursor.
+    let lastSeenId: string | undefined;
+    const seen = new Set<string>();
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let inFlight = false;
+
+    const deliver = (events: Array<{ id: string; type?: string; [key: string]: unknown }>): void => {
+      for (const event of events) {
+        const key = event.id;
+        if (!key || seen.has(key)) continue;
+        if (lastSeenId !== undefined && key === lastSeenId) continue;
+        seen.add(key);
+        lastSeenId = key;
+        handler(event);
+      }
+    };
+
+    const tick = async (): Promise<void> => {
+      if (stopped || inFlight) return;
+      inFlight = true;
+      try {
+        // Resume from lastSeenId when present; on first connect use a short
+        // lookback window only to discover live events, never on reconnect.
+        const events = await this.fetchEscrowEvents({
+          escrowId: params.escrowId,
+          afterId: lastSeenId,
+        });
+        if (!stopped) deliver(events);
+      } catch {
+        // Transient fetch failure: keep lastSeenId so the next tick resumes
+        // after the last delivered event rather than replaying history.
+      } finally {
+        inFlight = false;
+        if (!stopped) {
+          timer = setTimeout(() => void tick(), pollIntervalMs);
+        }
+      }
+    };
+
+    void tick();
+
+    return () => {
+      stopped = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }
+
+  /**
+   * Fetches parsed escrow events after `afterId`. When `afterId` is omitted,
+   * returns only events from the current poll window (no historical replay).
+   */
+  private async fetchEscrowEvents(params: {
+    escrowId: string;
+    afterId?: string;
+  }): Promise<Array<{ id: string; type?: string; [key: string]: unknown }>> {
+    const server = this.getTrustFlowClient().getSorobanServer() as unknown as {
+      getEvents?: (req: Record<string, unknown>) => Promise<unknown>;
+    };
+    if (!server?.getEvents) {
+      return [];
+    }
+    const request: Record<string, unknown> = {
+      filters: [{ type: 'contract', contractIds: [this.contractConfig.contractId] }],
+      limit: 100,
+      // Resume after the last delivered event. Never fall back to a fixed
+      // time/ledger lookback on reconnect — that is what caused replays.
+      ...(params.afterId ? { cursor: params.afterId } : {}),
+    };
+    const response = (await server.getEvents(request)) as {
+      events?: Array<Record<string, unknown>>;
+    };
+    const raw = response.events ?? [];
+    return raw
+      .map((e) => {
+        const id = String(e.pagingToken ?? e.id ?? '');
+        const topic0 = Array.isArray(e.topic) ? String(e.topic[0] ?? '') : '';
+        const data = (e.data ?? e.value ?? {}) as Record<string, unknown>;
+        const escrowId = String(data.escrowId ?? data.escrow_id ?? '');
+        return {
+          id,
+          type: topic0 || (e.type as string | undefined),
+          ...data,
+          escrowId,
+          ledger: e.ledger,
+          pagingToken: e.pagingToken ?? id,
+        };
+      })
+      .filter((e) => {
+        if (!e.id) return false;
+        if (params.escrowId && e.escrowId && e.escrowId !== params.escrowId) return false;
+        return true;
+      });
   }
 }

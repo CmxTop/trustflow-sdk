@@ -94,25 +94,6 @@ export function createMockHorizonServer(options: MockHorizonServerOptions = {}) 
 
   return {
     serverURL: new URL('https://mock-horizon.stellar.org'),
-    loadAccount: async (accountId: string) => ({
-      id: accountId,
-      accountId: () => accountId,
-      sequenceNumber: () => sequenceNumber,
-      sequence: sequenceNumber,
-      balances: [
-        {
-          asset_type: 'native',
-          balance: balanceXLM,
-        },
-      ],
-      incrementSequenceNumber: () => { },
-    }),
-    submitTransaction: async () => ({
-      hash: txHash,
-      successful: true,
-      ledger: 12345,
-    }),
-    fetchBaseFee: async () => baseFee,
     loadAccount: async (accountId: string) => {
       checkError();
       return {
@@ -126,7 +107,7 @@ export function createMockHorizonServer(options: MockHorizonServerOptions = {}) 
             balance: balanceXLM,
           },
         ],
-        incrementSequenceNumber: () => { },
+        incrementSequenceNumber: () => {},
       };
     },
     submitTransaction: async () => {
@@ -442,7 +423,7 @@ export function createMockSorobanServer(options: MockSorobanServerOptions = {}):
       return {
         accountId: () => accountId,
         sequenceNumber: () => '1',
-        incrementSequenceNumber: () => { },
+        incrementSequenceNumber: () => {},
       };
     },
 
@@ -758,3 +739,13 @@ export function buildMockContractEvent(overrides: Record<string, any> = {}) {
     ...overrides,
   };
 }
+
+export {
+  createMockTrustFlowClient,
+  createMockEscrowClient,
+  createMockJurorClient,
+  type PublicInterface,
+  type MockTrustFlowClient,
+  type MockEscrowClient,
+  type MockJurorClient,
+} from './clients';
