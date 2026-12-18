@@ -292,7 +292,11 @@ function parseBytes(val: unknown, path: string): Buffer {
  */
 export type SpecUpgradeStatus = 'first-fetch' | 'unchanged' | 'upgrade';
 
-/** In-memory content-hash store keyed by contract ID (populates across a process). */
+/**
+ * In-memory content-hash store keyed by `{network}:{contractId}` so that the
+ * same contract ID on different networks (e.g. a dev tool that switches between
+ * mainnet and testnet) never serves the wrong network's cached spec (#1000).
+ */
 const specContentHashes = new Map<string, string>();
 
 /**
@@ -325,6 +329,10 @@ export function computeSpecContentHash(entries: xdr.ScSpecEntry[]): string {
  * Records the content hash for a contract's spec and reports whether the
  * spec changed relative to the previous cached hash.
  *
+ * The cache key is `{network}:{contractId}` so that switching the client's
+ * network (e.g. mainnet → testnet) with the same contract ID never serves a
+ * stale spec from the other network (#1000).
+ *
  * A missing prior hash means the local cache was cleared (or this is the
  * first fetch) and must be reported as `first-fetch`, never as an upgrade
  * (#919).
@@ -332,10 +340,12 @@ export function computeSpecContentHash(entries: xdr.ScSpecEntry[]): string {
 export function recordAndDetectSpecUpgrade(
   contractId: string,
   entries: xdr.ScSpecEntry[],
+  network?: string,
 ): { status: SpecUpgradeStatus; previousHash?: string; contentHash: string } {
+  const cacheKey = network ? `${network}:${contractId}` : contractId;
   const contentHash = computeSpecContentHash(entries);
-  const previousHash = specContentHashes.get(contractId);
-  specContentHashes.set(contractId, contentHash);
+  const previousHash = specContentHashes.get(cacheKey);
+  specContentHashes.set(cacheKey, contentHash);
   if (previousHash === undefined) {
     return { status: 'first-fetch', contentHash };
   }
@@ -364,6 +374,10 @@ export class SorobanSpec {
    * @param specEntries - Array or single Soroban spec entry (XDR base64/hex strings, ScSpecEntry
    * objects, or Buffers). Entries from a second copy of `@stellar/stellar-sdk` are accepted
    * as long as they expose `toXDR()`.
+   * @param contractId - Optional contract ID, used to detect on-chain spec upgrades (#919).
+   * @param network - Optional network identifier (e.g. `'TESTNET'`, `'MAINNET'`). When supplied
+   *   the upgrade-detection cache is keyed by `{network}:{contractId}` so that the same contract
+   *   ID on different networks never serves a stale cached spec (#1000).
    * @throws {TrustFlowError} `INVALID_CONTRACT_CALL` naming the index of any entry that is
    * not a supported type or cannot be decoded
    */
@@ -375,12 +389,13 @@ export class SorobanSpec {
       | Uint8Array
       | Buffer,
     contractId?: string,
+    network?: string,
   ) {
     const list = Array.isArray(specEntries) ? specEntries : [specEntries];
     this.entries = this.parseEntries(list);
     this.indexEntries();
     if (contractId) {
-      const detection = recordAndDetectSpecUpgrade(contractId, this.entries);
+      const detection = recordAndDetectSpecUpgrade(contractId, this.entries, network);
       if (detection.status === 'upgrade') {
         console.warn(
           '[trustflow] contract upgrade detected for ' +
