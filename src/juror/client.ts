@@ -10,16 +10,20 @@ import type {
   SubmitRevealParams,
   SubmitRevealResult,
   JurorClientOptions,
+  JurorAssignment,
+  GetJurorAssignmentsParams,
+  GetJurorAssignmentsSDKResult,
 } from '../types/juror';
 export type { JurorClientOptions } from '../types/juror';
-import type { SDKResult } from '../types/index';
+import type { SDKResult, Dispute } from '../types/index';
 
 import { buildVoteArgs, buildRevealArgs } from '../contract/build';
 import { invokeContract } from '../contract/invoke';
 import { VoteSchema } from '../schemas';
-import { TrustFlowError } from '../errors';
+import { TrustFlowError, mapContractError } from '../errors';
 import { randomBytes } from '../utils/crypto';
 import { isValidEscrowId, isValidStellarAddress } from '../utils/validation';
+import { createApiHttpClient, toApiErrorMessage } from '../utils/http';
 
 const VALID_CHOICES: VoteChoice[] = ['approve', 'reject', 'abstain'];
 
@@ -92,7 +96,11 @@ export function createVoteCommitment(voteForDepositor: boolean, salt?: Uint8Arra
  * @param salt - The 32-byte secret salt used during commitment creation
  * @returns RevealVoteResult containing the vote, salt, and verified commitment hash
  */
-export function revealVote(voteForDepositor: boolean, salt: Uint8Array): RevealVoteResult {
+export function revealVote(
+  voteForDepositor: boolean,
+  salt: Uint8Array,
+  expectedCommitment?: Uint8Array | string,
+): RevealVoteResult {
   if ((voteForDepositor as unknown) === 'abstain') {
     throw new TrustFlowError(
       "Commit-reveal voting does not support 'abstain'. Callers needing 'abstain' must cast a plaintext vote instead.",
@@ -115,6 +123,19 @@ export function revealVote(voteForDepositor: boolean, salt: Uint8Array): RevealV
   const commitment = new Uint8Array(hash(Buffer.from(preimage)));
   const commitmentHex = Buffer.from(commitment).toString('hex');
   const saltHex = Buffer.from(salt).toString('hex');
+
+  if (expectedCommitment !== undefined) {
+    const expectedHex =
+      typeof expectedCommitment === 'string'
+        ? expectedCommitment.toLowerCase().replace(/^0x/, '')
+        : Buffer.from(expectedCommitment).toString('hex');
+    if (commitmentHex !== expectedHex) {
+      throw new TrustFlowError(
+        'Reveal does not hash back to the original commitment',
+        'VALIDATION_ERROR',
+      );
+    }
+  }
 
   return {
     voteForDepositor,
@@ -306,8 +327,114 @@ export class JurorClient {
     return revealVote(voteForDepositor, salt);
   }
 
+  /** Lazily builds an HTTP client for the TrustFlow backend API. */
+  private getApiHttp() {
+    if (!this.config.apiBaseUrl) {
+      throw TrustFlowError.validation('apiBaseUrl', 'Required for juror assignment lookups');
+    }
+    return createApiHttpClient({
+      baseURL: this.config.apiBaseUrl,
+      timeoutMs: this.config.timeoutMs,
+      additionalHeaders: {
+        Authorization: `Bearer ${this.config.apiKey ?? ''}`,
+      },
+    });
+  }
+
+  /**
+   * Lists the disputes a juror is assigned to, excluding ones they have
+   * already voted on by default (#930).
+   *
+   * Fetches the juror's assignment list and their cast-votes record from the
+   * backend, then cross-references the two so already-handled disputes are
+   * not re-surfaced as pending work.
+   *
+   * @param params - `wallet` is the juror's Stellar address; `excludeVoted`
+   *   defaults to true
+   * @returns `{ ok: true, data: JurorAssignment[] }` of pending assignments
+   */
+  async getJurorAssignments(
+    params: GetJurorAssignmentsParams,
+  ): Promise<GetJurorAssignmentsSDKResult> {
+    if (!params?.wallet || !isValidStellarAddress(params.wallet)) {
+      return { ok: false, error: 'wallet must be a valid Stellar address' };
+    }
+    const excludeVoted = params.excludeVoted !== false;
+
+    let http;
+    try {
+      http = this.getApiHttp();
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+
+    try {
+      const wallet = encodeURIComponent(params.wallet);
+      const [assignmentsRes, votesRes] = await Promise.all([
+        http.get<JurorAssignment[]>(`/jurors/${wallet}/assignments`),
+        http
+          .get<{ disputeId: string }[]>(`/jurors/${wallet}/votes`)
+          .catch(() => ({ data: [] as { disputeId: string }[] })),
+      ]);
+
+      const assignments = Array.isArray(assignmentsRes.data) ? assignmentsRes.data : [];
+      const votedIds = new Set(
+        (Array.isArray(votesRes.data) ? votesRes.data : []).map((v) => String(v.disputeId)),
+      );
+
+      const pending = excludeVoted
+        ? assignments.filter(
+            (a) => !a.voted && !votedIds.has(String(a.disputeId)),
+          )
+        : assignments;
+
+      return { ok: true, data: pending };
+    } catch (e) {
+      return { ok: false, error: toApiErrorMessage(e) };
+    }
+  }
+
+  /**
+   * Fetches a dispute's voting-window end (UNIX ms) from the backend.
+   * Returns `undefined` when the dispute cannot be read, so callers can
+   * choose to proceed or fail closed.
+   */
+  private async fetchVotingEndsAt(disputeId: string): Promise<number | undefined> {
+    let http;
+    try {
+      http = this.getApiHttp();
+    } catch {
+      return undefined;
+    }
+    try {
+      const res = await http.get<Dispute>(`/disputes/${encodeURIComponent(disputeId)}`);
+      const raw = res.data?.votingEndsAt;
+      if (raw === undefined || raw === null) return undefined;
+      const n = typeof raw === 'number' ? raw : Date.parse(String(raw));
+      return Number.isFinite(n) ? n : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Returns true when the dispute's voting window has closed. A missing
+   * window is treated as open so the on-chain contract remains the final
+   * authority when the SDK cannot read a deadline.
+   */
+  private isVotingWindowClosed(votingEndsAt: number | string | undefined): boolean {
+    if (votingEndsAt === undefined || votingEndsAt === null) return false;
+    const end = typeof votingEndsAt === 'number' ? votingEndsAt : Date.parse(String(votingEndsAt));
+    if (!Number.isFinite(end)) return false;
+    return Date.now() >= end;
+  }
+
   /**
    * Casts a juror's vote on a dispute via the TrustFlow contract.
+   *
+   * Checks the dispute's voting window client-side before building or
+   * submitting the transaction (#929), so a closed window fails fast with a
+   * typed `VOTING_WINDOW_CLOSED` error instead of an opaque on-chain reject.
    *
    * @param params - disputeId, jurorAddress, and the vote (plaintext or encrypted)
    * @returns `{ ok: true, data: { txHash, ... } }` on success, `{ ok: false, error }` on failure
@@ -327,6 +454,18 @@ export class JurorClient {
 
     if (!params.vote.encrypted && !VALID_CHOICES.includes(params.vote.choice as VoteChoice)) {
       return { ok: false, error: `vote.choice must be one of: ${VALID_CHOICES.join(', ')}` };
+    }
+
+    // #929 — reject a closed voting window before building the transaction.
+    let votingEndsAt = params.votingEndsAt;
+    if (votingEndsAt === undefined) {
+      votingEndsAt = await this.fetchVotingEndsAt(params.disputeId);
+    }
+    if (this.isVotingWindowClosed(votingEndsAt)) {
+      return {
+        ok: false,
+        error: TrustFlowError.votingWindowClosed(params.disputeId).message,
+      };
     }
 
     let args: unknown[];
@@ -432,6 +571,19 @@ export class JurorClient {
       return { ok: false, error: 'Salt must be a 32-byte Uint8Array or 64-character hex string' };
     }
 
+    const saltBytes =
+      typeof p.salt === 'string' ? Uint8Array.from(Buffer.from(p.salt, 'hex')) : p.salt;
+    if (p.commitment !== undefined) {
+      try {
+        revealVote(p.voteForDepositor, saltBytes, p.commitment);
+      } catch (e) {
+        return {
+          ok: false,
+          error: e instanceof Error ? e.message : 'Reveal does not hash back to the original commitment',
+        };
+      }
+    }
+
     let args: unknown[];
     try {
       args = buildRevealArgs(p.disputeId, p.jurorAddress, p.voteForDepositor, p.salt);
@@ -462,4 +614,56 @@ export class JurorClient {
       },
     };
   }
+
+  /**
+   * Claims a juror reward for a dispute. Throws {@link AlreadyClaimedError}
+   * when the reward was already claimed (contract error #12).
+   */
+  async claimJurorReward(params: {
+    disputeId: string;
+    jurorAddress: string;
+  }): Promise<SDKResult<{ txHash: string; disputeId: string; jurorAddress: string }>> {
+    const result = await invokeContract(
+      this.getTrustFlowClient(),
+      'claim_juror_reward',
+      [params.disputeId, params.jurorAddress],
+      params.jurorAddress,
+    );
+    if (!result.success) {
+      throw mapContractError(result.error, result.errorCode);
+    }
+    return {
+      ok: true,
+      data: {
+        txHash: result.txHash ?? '',
+        disputeId: params.disputeId,
+        jurorAddress: params.jurorAddress,
+      },
+    };
+  }
+}
+
+/**
+ * Non-authoritative local preview of juror selection for UI only (issue #933).
+ * Seeds from a higher-entropy source than Date.now(); never use as an actual
+ * selection mechanism — on-chain randomness is authoritative.
+ */
+export function previewJurorSelection(pool: string[], seed?: Uint8Array): string | undefined {
+  if (pool.length === 0) return undefined;
+  const s = seed ?? randomBytes(32);
+  let acc = 0;
+  for (let i = 0; i < s.length; i++) acc = (acc + s[i]!) % pool.length;
+  return pool[acc];
+}
+
+/**
+ * Eligibility check that subtracts pending (not-yet-settled) stake withdrawals
+ * so a juror about to drop below the threshold is excluded (issue #932).
+ */
+export function isJurorEligible(params: {
+  stakedBalance: bigint;
+  pendingWithdrawal: bigint;
+  threshold: bigint;
+}): boolean {
+  return params.stakedBalance - params.pendingWithdrawal >= params.threshold;
 }

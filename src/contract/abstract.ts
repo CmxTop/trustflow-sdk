@@ -39,7 +39,7 @@ export abstract class AbstractContractClient {
   ) {
     this.client = client;
     this.contractId = contractId ?? client.contractId;
-    this.spec = new SorobanSpec(specEntries);
+    this.spec = new SorobanSpec(specEntries, this.contractId);
   }
 
   /** Returns the parsed method signature, including `parameters: []` for zero-argument methods. */

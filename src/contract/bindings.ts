@@ -279,8 +279,10 @@ export function generateTypeScriptBindings(
     const camelName = toCamelCase(fnName);
     const returnType = fnSpec.outputs.length > 0 ? mapScSpecTypeToTs(fnSpec.outputs[0]) : 'unknown';
 
-    // Build args interface
-    const argsTypeFields = fnSpec.inputs
+    // Build args interface. Zero-arg methods have an empty inputs array and
+    // must generate a no-parameter helper, not crash the builder (#918).
+    const inputs = Array.isArray(fnSpec.inputs) ? fnSpec.inputs : [];
+    const argsTypeFields = inputs
       .map((inp) => `${inp.name}: ${mapScSpecTypeToTs(inp.type)}`)
       .join('; ');
     const argsParamType = argsTypeFields ? `{ ${argsTypeFields} }` : 'Record<string, never>';
